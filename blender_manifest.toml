@@ -1,0 +1,10 @@
+schema_version = "1.0.0"
+id = "studio_fields"
+version = "0.16.3"
+name = "Studio Fields"
+tagline = "Fields, forces, particles, dissolve, dynamics, cloners and deformers"
+maintainer = "Studio Kekere"
+type = "add-on"
+blender_version_min = "5.1.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Animation", "Geometry Nodes", "Object"]
