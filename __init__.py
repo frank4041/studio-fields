@@ -8,7 +8,7 @@ from .particles import PMOD_ITEMS
 from .noise_types import TYPES as NOISE_TYPES
 
 bl_info = {
-    'name': 'Studio Fields', 'author': 'Studio Kekere', 'version': (0, 16, 3),
+    'name': 'Studio Fields', 'author': 'Studio Kekere', 'version': (0, 17, 0),
     'blender': (5, 1, 0), 'location': '3D View > Studio Fields / N > Studio Fields / Modifier Properties',
     'description': 'Cloners, Fields, field modifiers, Weight Maps, DynaCurve and five field-driven deformers and Track Object',
     'category': 'Object',

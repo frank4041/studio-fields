@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "studio_fields"
-version = "0.16.3"
+version = "0.17.0"
 name = "Studio Fields"
 tagline = "Fields, forces, particles, dissolve, dynamics, cloners and deformers"
 maintainer = "Studio Kekere"
