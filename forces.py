@@ -106,6 +106,12 @@ def frame_strengths(scene,*_):
 def loaded(*_):
     for obj in bpy.data.objects:
         if obj.get('sf_native_force') and not obj.library:push_strength(obj)
+    # Turbulence modifiers saved before the noise type list only had the Curl switch: show the type they use.
+    from .particles import noise_kind
+    for obj in bpy.data.objects:
+        if obj.library or obj.sf.kind!='PMODIFIER' or not obj.sf.effects:continue
+        e=obj.sf.effects[0]
+        if e.pmod=='TURBULENCE' and not e.is_property_set('p_noise_type'):e.p_noise_type=noise_kind(e)
 
 
 def rebuild_consumers():

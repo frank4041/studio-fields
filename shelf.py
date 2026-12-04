@@ -13,10 +13,10 @@ CHILDREN={'effectors':[('X_PLAIN','Plain','GRID'),('X_RANDOM','Random','RANDOM')
 # Particles: emitters first, then modifiers grouped like X-Particles. '|' starts a column, '-' a heading.
 CHILDREN['particles']=[('|EMIT','Emitters',''),('EM_OBJECT','From Object',''),('EM_DISC','Disc',''),('EM_SPHERE','Sphere',''),('EM_BOX','Box',''),('EM_POINT','Point',''),
     ('|MOTION','Motion',''),('PM_GRAVITY','Gravity',''),('PM_WIND','Wind',''),('PM_TURBULENCE','Turbulence',''),('PM_DRAG','Drag',''),('PM_LIMIT','Speed Limit',''),
-    ('PM_VORTEX','Vortex',''),('PM_ATTRACT','Attract',''),('PM_CURVE','Follow Curve',''),('PM_FOLLOW','Follow Geometry',''),
-    ('|CONTACT','Contact',''),('PM_COLLIDE','Collide',''),('PM_KILL','Kill',''),('PM_FREEZE','Freeze',''),('PM_STICKY','Sticky',''),
+    ('PM_VORTEX','Vortex',''),('PM_ATTRACT','Attract',''),('PM_CURVE','Follow Curve',''),('PM_FOLLOW','Follow Geometry',''),('PM_SEPARATE','Push Apart',''),('PM_FLOCK','Flock',''),
+    ('|CONTACT','Contact',''),('PM_COLLIDE','Collide',''),('PM_KILL','Kill',''),('PM_FREEZE','Freeze',''),('PM_STICKY','Sticky',''),('PM_SPAWN','Spawn',''),
     ('-LOOK','Look',''),('PM_COLOR','Color',''),('PM_SCALE','Scale',''),('PM_SPIN','Spin','')]
-MOTION_KEYS={'PM_GRAVITY','PM_WIND','PM_TURBULENCE','PM_DRAG','PM_LIMIT','PM_VORTEX','PM_ATTRACT','PM_CURVE','PM_FOLLOW'}
+MOTION_KEYS={'PM_GRAVITY','PM_WIND','PM_TURBULENCE','PM_DRAG','PM_LIMIT','PM_VORTEX','PM_ATTRACT','PM_CURVE','PM_FOLLOW','PM_SEPARATE','PM_FLOCK'}
 COLORS={'effects':(1,.45,.55,1),'cloners':(.4,.85,.63,1),'fields':(.38,.7,1,1),'deformers':(.85,.61,1,1),'curves':(1,.72,.38,1)}
 _TEXTURES={}
 

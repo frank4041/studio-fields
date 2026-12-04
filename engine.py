@@ -135,6 +135,7 @@ def drive(target, prop, obj, path, index=None, expression='v'):
     var = d.variables.new()
     var.name = 'v'
     var.type = 'SINGLE_PROP'
+    var.targets[0].id_type = getattr(obj, 'id_type', 'OBJECT')
     var.targets[0].id = obj
     var.targets[0].data_path = path
 
