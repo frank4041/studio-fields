@@ -77,6 +77,7 @@ def build(obj,controller,mod=None):
         tree=new_tree('SF Dissolve · '+obj.name);tree.interface.new_socket(name='Geometry',in_out='INPUT',socket_type='NodeSocketGeometry')
         tree.is_modifier=True;mod.node_group=tree
     tree['sf_dissolve_owner']=obj;tree['sf_dissolve_controller']=controller;tree['sf_dissolve_version']=1
+    from . import updates;updates.invalidate(obj,controller)  # controller -> owners map
     if tree.animation_data:tree.animation_data_clear()
     tree.nodes.clear();g=Graph(tree)
     inp=g.node('NodeGroupInput');out=g.node('NodeGroupOutput')

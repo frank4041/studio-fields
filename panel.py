@@ -207,7 +207,7 @@ def auto_apply():
     # is refreshed when objects come or go, a setting changes, or every sixth tick, not 12x a second.
     from . import updates
     from .engine import sf_objects
-    extra=set(updates.HINT);updates.HINT.clear()
+    extra=updates.take_hints()  # current names, even if renamed since they were marked
     pending=[o for o in sf_objects(extra=extra) if (o.sf.needs_rebuild or o.sf.axis_pending) and (o.sf.kind!='NONE' or o.sf.sim_native!='NONE')]
     # Fields first so the tools that use them rebuild with the new shape.
     pending.sort(key=lambda o:0 if o.sf.kind=='FIELD' else 1)

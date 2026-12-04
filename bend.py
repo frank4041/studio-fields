@@ -63,6 +63,7 @@ def build(obj, controller, mod=None):
         mod.node_group = tree
     tree['sf_bend_owner'] = obj
     tree['sf_bend_controller'] = controller
+    from . import updates; updates.invalidate(obj, controller)  # controller -> owners map
     tree['sf_bend_version'] = 7
     tree['sf_deformer_kind'] = controller.sf.kind
     if tree.animation_data:

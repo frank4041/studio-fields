@@ -5,6 +5,7 @@ from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProp
                        FloatVectorProperty, IntProperty, PointerProperty, StringProperty)
 from . import engine
 from .particles import PMOD_ITEMS
+from .noise_types import TYPES as NOISE_TYPES
 
 bl_info = {
     'name': 'Studio Fields', 'author': 'Studio Kekere', 'version': (0, 16, 3),
@@ -227,12 +228,21 @@ class SF_ControllerGate(bpy.types.PropertyGroup):
 
 LINK_KINDS=engine.LINK_KINDS
 
+def solo_update(self,context):
+    # Stack solo flag and old driver paths only (no rebuild), so solo shows at once.
+    obj=self.id_data
+    if isinstance(obj,bpy.types.Object):
+        if engine.solo_sync(obj):engine.solo_retarget(obj)
+    touch(self,context)
+
 class SF_FieldLink(bpy.types.PropertyGroup):
     alive: BoolProperty(get=lambda self:self.kind!='FIELD' or shared_scene(self.id_data,self.field))
     kind: EnumProperty(name='Layer type',items=LINK_KINDS,default='FIELD',options=set(),update=refresh_cloner,
         description='Field layers add values. Modifier layers change everything above them in the stack')
     field: PointerProperty(type=bpy.types.Object, poll=field_poll, update=refresh_cloner)
-    enabled: BoolProperty(name='Enabled', default=True, update=touch)
+    enabled: BoolProperty(name='Enabled', default=True, update=solo_update)
+    solo: BoolProperty(name='Solo', default=False, update=solo_update,
+        description='Only soloed Fields in this stack count; the others act as if switched off. For finding which Field does what')
     weight: FloatProperty(name='Weight', default=1.0, min=0.0, max=1.0, update=touch,
         description='Field: amount blended in. Modifier: mix between the unmodified and modified value')
     blend: EnumProperty(name='Blend', items=[(x, n, '') for x, n in [
@@ -334,6 +344,8 @@ class SF_Effect(bpy.types.PropertyGroup):
     scale_factor: FloatVectorProperty(name='Scale', get=get_scale, set=set_scale, min=0.0,
         description='Actual scale factors: 1 preserves size, 0 collapses, 2 doubles')
     fields: CollectionProperty(type=SF_FieldLink)
+    # A switched-on Field here is soloed; Field slot drivers read it (kept by solo_sync).
+    solo_any: BoolProperty(default=False,options={'HIDDEN'})
     active_field: IntProperty(default=0)
     # ---- particle modifiers (layer_type PMOD on an emitter). Numbers are driven: no rebuild.
     pmod: EnumProperty(name='Modifier',items=PMOD_ITEMS,default='GRAVITY',options=set(),update=refresh_cloner)
@@ -353,6 +365,7 @@ class SF_Effect(bpy.types.PropertyGroup):
     p_random: FloatProperty(name='Variation',default=0.0,min=0.0,max=1.0,update=touch)
     p_resolution: IntProperty(name='Curve Samples',default=128,min=8,max=4096,update=touch,description='Points sampled along the curve. More = more precise on long curves')
     p_kill_end: BoolProperty(name='Remove at end',default=False,update=touch)
+    p_noise_type: EnumProperty(name='Noise',items=NOISE_TYPES,default='CURL',options=set(),update=refresh_cloner,description='How the turbulence pattern is shaped')
     p_curl: BoolProperty(name='Curl',default=True,update=refresh_cloner,description='Divergence-free curl noise: smooth swirls that never clump')
     p_object: PointerProperty(name='Object',type=bpy.types.Object,poll=alive_poll,update=refresh_cloner)
     p_color: FloatVectorProperty(name='Color',default=(1.0,0.45,0.1,1.0),size=4,min=0.0,max=1.0,subtype='COLOR',update=touch)
@@ -361,6 +374,10 @@ class SF_Effect(bpy.types.PropertyGroup):
     p_scale_mode: EnumProperty(name='Scale by',items=[('LIFE','Life','Curve over each particle\'s life'),('SPEED','Speed','Curve by speed'),('RANDOM','Random','Random spot on the curve'),('FIELD','Field','The Fields choose the spot on the curve')],default='LIFE',options=set(),update=refresh_cloner)
     p_spin_mode: EnumProperty(name='Mode',items=[('SPIN','Spin','Tumble at a set speed'),('ALIGN','Align to Motion','Point along the direction of travel')],default='SPIN',options=set(),update=refresh_cloner)
     p_collide_mode: EnumProperty(name='Collider',items=[('FLOOR','Floor','Infinite flat floor'),('OBJECT','Mesh','Any mesh object')],default='FLOOR',options=set(),update=refresh_cloner)
+    p_form_start: EnumProperty(name='Start',items=[('OBJECT','On Object','New particles are born on the target mesh and flow over its surface to their spots'),('EMITTER','From Emitter','Particles fly in from wherever the emitter makes them')],default='OBJECT',options=set(),update=refresh_cloner)
+    p_hold: BoolProperty(name='Hold Shape',default=False,update=refresh_cloner,description='Particles that reach their spot stop ageing, so the finished shape stays instead of dying away and rebuilding')
+    p_scatter: FloatProperty(name='Start Scatter',default=0.0,min=0.0,soft_max=10.0,subtype='DISTANCE',update=touch,description='New particles start this far around their own spot on the surface, so the shape gathers from a cloud. 0 = they fly in from where the emitter makes them')
+    p_follow_mode: EnumProperty(name='Mode',items=[('FORM','Form Shape','Each particle flies to its own spot on the surface, so they spread over the whole mesh and hold its shape'),('SLIDE','Slide','Particles are pulled to the nearest point and slide along the surface')],default='FORM',options=set(),update=refresh_cloner)
     p_kill_mode: EnumProperty(name='Kill',items=[('CHANCE','Random','A chance every second'),('SLOW','When Slow','Once they slow below a speed')],default='CHANCE',options=set(),update=refresh_cloner)
     p_uid: StringProperty(options={'HIDDEN'})
     p_modifier: PointerProperty(name='Modifier',type=bpy.types.Object,poll=alive_poll,update=refresh_cloner,description='Particle modifier object used at this point of the emitter\'s stack')
@@ -467,6 +484,7 @@ class SF_Settings(bpy.types.PropertyGroup):
         default='NONE',options=set(),update=refresh_cloner,
         description='Turn this Field into a force for Studio Fields particles and clone dynamics. Its shape and falloff decide where it acts')
     force_strength: FloatProperty(name='Strength',default=2.0,soft_min=-20,soft_max=20,update=touch)
+    force_noise_type: EnumProperty(name='Noise',items=NOISE_TYPES,default='SIMPLEX',options=set(),update=refresh_cloner,description='How the turbulence pattern is shaped')
     force_noise_scale: FloatProperty(name='Noise size',default=1.0,min=0.01,soft_max=10,update=touch)
     force_native_strength: FloatProperty(name='Physics strength',default=300.0,soft_min=-5000,soft_max=5000,update=force_strength_update,
         description='Strength for Blender cloth, soft and rigid bodies. Cloth usually needs a few hundred or more')
@@ -721,11 +739,42 @@ class SF_Settings(bpy.types.PropertyGroup):
     show_guides: BoolProperty(name='Falloff guides', default=True, update=touch)
     preview: BoolProperty(name='Influence preview', default=False, update=refresh_cloner,
         description='Colour clones by the selected effect influence; viewport only, use Material Preview')
+
+    # ---- Field value preview (field_preview.py) ----
+    vp_mode: EnumProperty(name='Value Preview',items=[('OFF','Off','No value preview'),('SLICE','Slice','Colour a plane through the Field by its value'),
+        ('POINTS','Points','A block of dots, larger and brighter where the value is higher')],default='OFF',options=set(),update=redraw_ui,
+        description='Show the value this Field gives, in the viewport only')
+    vp_axis: EnumProperty(name='Slice Axis',items=[('X','X','Slice across the Field\'s local X'),('Y','Y','Slice across the Field\'s local Y'),('Z','Z','Slice across the Field\'s local Z')],
+        default='Z',options=set(),update=redraw_ui)
+    vp_position: FloatProperty(name='Position',default=0.0,min=-1.25,max=1.25,update=redraw_ui,description='Where the slice cuts along its axis. −1 and +1 are the Field\'s faces')
+    vp_resolution: IntProperty(name='Resolution',default=128,min=16,max=256,update=redraw_ui,description='Samples along each side of the slice')
+    vp_points: IntProperty(name='Points per Side',default=16,min=4,max=32,update=redraw_ui,description='Dots along each side of the block (up to 32 × 32 × 32)')
+
+    # ---- particle panel (particles.py, pmod_presets.py) ----
+    def _pui(name):
+        def call(self,arg):  # poll(self,obj) and update(self,context): Blender wants exactly 2 arguments
+            from . import particles
+            return getattr(particles,name)(self,arg)
+        return call
+    # ui_ prefix: kept out of build signatures, so picking a row never rebuilds the simulation.
+    ui_pmod_active: PointerProperty(type=bpy.types.Object,poll=_pui('pmod_poll'),options={'HIDDEN'},name='Selected Modifier')
+    ui_pick_emitter: PointerProperty(type=bpy.types.Object,poll=_pui('pick_emitter_poll'),update=_pui('pick_emitter'),name='Add Emitter',
+        description='Pick an emitter (eyedropper, or drag one in from the Outliner) to make it use this modifier')
+    ui_pick_modifier: PointerProperty(type=bpy.types.Object,poll=_pui('pick_modifier_poll'),update=_pui('pick_modifier'),name='Use Modifier',
+        description='Pick a particle modifier that is already in the scene (eyedropper, or drag one in from the Outliner). It is shared, not copied')
+
+    # ---- viewport HUD and gizmos (hud.py, pgizmos.py) ----
+
+    # ---- Stack (stack.py) ----
+
     needs_rebuild: BoolProperty(default=False,options={'HIDDEN'})
     axis_pending: BoolProperty(default=False,options={'HIDDEN'})
     group: PointerProperty(type=bpy.types.NodeTree)
 
 CLASSES = (SF_ControllerGate, SF_FieldLink, SF_Effect, SF_PoseKey, SF_Settings)
+# Newer parts, registered after everything else (each may define register/unregister).
+# A name whose file does not exist is skipped.
+EXTRA_MODULES = ('field_preview', 'hud', 'pgizmos', 'pmod_presets')
 
 def _all_operator_classes():
     import importlib
@@ -743,6 +792,7 @@ def register():
     api.apply_descriptions(list(_all_operator_classes()))
     for cls in api.CLASSES+timeoffset.CLASSES+multimaterial.CLASSES:
         bpy.utils.register_class(cls)
+    timeoffset.register()
     from . import icons
     icons.register()
     from . import updates
@@ -779,14 +829,29 @@ def register():
     posemorph.register()
     from . import shader_nodes
     shader_nodes.register()
+    import importlib
+    for name in EXTRA_MODULES:
+        try:mod=importlib.import_module(__name__+'.'+name)
+        except ModuleNotFoundError as exc:
+            if exc.name!=__name__+'.'+name:raise
+            continue
+        if hasattr(mod,'register'):mod.register()
 
 def unregister():
     import importlib
+    for name in reversed(EXTRA_MODULES):
+        try:mod=importlib.import_module(__name__+'.'+name)
+        except ModuleNotFoundError:continue
+        try:
+            if hasattr(mod,'unregister'):mod.unregister()
+        except Exception as exc:print('Studio Fields: unregister',name,exc)
     for name in ['shader_nodes','icons','posemorph','stack','panel','simulations','dynamics', 'forces', 'dissolve', 'particles', 'weightmap', 'migrations', 'shelf', 'handles', 'updates', 'guides', 'ui', 'bend']:
         # Keep going if one part fails so nothing stays half-registered.
         try:importlib.import_module(__name__+'.'+name).unregister()
         except Exception as exc:print('Studio Fields: unregister',name,exc)
     from . import api, timeoffset, multimaterial
+    try:timeoffset.unregister()
+    except Exception as exc:print('Studio Fields: unregister timeoffset',exc)
     for cls in reversed(api.CLASSES+timeoffset.CLASSES+multimaterial.CLASSES):
         try:bpy.utils.unregister_class(cls)
         except RuntimeError:pass

@@ -3,9 +3,10 @@
 import math
 import bpy
 from mathutils import Vector
+from .identity import runtime
 
 HANDLE = None
-CACHE = {}  # object pointer -> (signature, [outer batch, inner batch])
+CACHE = {}  # identity.runtime(object) -> (signature, [outer batch, inner batch]); pointers get reused after undo
 DEFORM_KEYS=('kind','bend_axis','bend_reverse','bend_width','bend_depth','bend_length','bend_angle','bend_mode','bend_direction',
              'bend_keep_length','bend_roll','deform_strength','deform_curvature','deform_fillet','paper_preset','paper_radius','paper_flex','paper_page')
 
@@ -44,26 +45,18 @@ def plane_segments(x):
 
 def linear_inner(obj):
     """Local X where a Linear Field reaches full strength (the zero edge is X = +1)."""
-    s=obj.sf
-    if s.use_ramp_length:
-        sx=abs(obj.matrix_world.to_scale().x) or 1e-6
-        return 1.0-s.ramp_length/sx
-    return 1.0-2.0*s.softness
+    from .field_eval import inner_extent
+    return inner_extent(obj)
 
 
 def linear_ramp(obj):
     """Extra guide for a Linear Field: rungs where the value reaches 25/50/75% (after the
     falloff curve) and an arrow pointing toward full strength."""
-    from .engine import falloff_value
-    inner=linear_inner(obj);kind=obj.sf.falloff
+    from .field_eval import level_x
+    inner=linear_inner(obj)
     rungs=[]
     for target in (0.25,0.5,0.75):
-        lo,hi=0.0,1.0
-        for _ in range(30):  # invert the falloff numerically
-            mid=(lo+hi)*.5
-            if falloff_value(mid,kind)<target:lo=mid
-            else:hi=mid
-        t=(lo+hi)*.5;x=1.0-t*(1.0-inner)
+        x=level_x(obj,target)
         rungs.append(((x,-1,0),(x,1,0)))
         w=0.25+0.5*target
         rungs.append(((x,0,-w),(x,0,w)))
@@ -72,17 +65,19 @@ def linear_ramp(obj):
 
 
 def guide_segments(shape, softness, obj=None):
-    """Canonical positions match engine.py's pre-remap shape equations."""
+    """Canonical positions come from field_eval, the Python twin of build_field."""
+    from .field_eval import inner
     if shape == 'LINEAR' and obj is not None:
         return plane_segments(1.0), plane_segments(linear_inner(obj))+linear_ramp(obj)
+    k=inner(shape,softness)
     if shape == 'BOX':
-        return box_segments(), box_segments(1.0-softness)
+        return box_segments(), box_segments(k)
     if shape == 'SPHERE':
-        return sphere_segments(), sphere_segments(1.0-softness)
+        return sphere_segments(), sphere_segments(k)
     if shape == 'PLANE':
-        return plane_segments(-1.0)+plane_segments(1.0),plane_segments(-1.0+softness)+plane_segments(1.0-softness)
+        return plane_segments(-1.0)+plane_segments(1.0),plane_segments(-k)+plane_segments(k)
     if shape == 'LINEAR':
-        return plane_segments(1.0), plane_segments(1.0-2.0*softness)
+        return plane_segments(1.0), plane_segments(k)
     return [], []
 
 
@@ -107,12 +102,14 @@ def draw():
         return
     # Guides are part of the tool, not an optional overlay: every visible Field and
     # deformer always shows its shape and falloff. Selection only changes brightness.
-    scene_objects=context.view_layer.objects if context.view_layer else []
-    selected={o.as_pointer() for o in context.selected_objects}
-    fields = [o for o in scene_objects
+    # One pass over the view layer per redraw; every filter below runs on the short list of tools.
+    tools=[o for o in (context.view_layer.objects if context.view_layer else ()) if o.sf.kind!='NONE']
+    from . import field_preview;field_preview.draw(context,tools)  # value slices/dots, under the guides
+    selected={runtime(o) for o in context.selected_objects}
+    fields = [o for o in tools
               if o.sf.kind in {'FIELD','BEND','TWIST','BULGE','TAPER','SHEAR'} and o.sf.show_guides and o.visible_get()]
-    placeholders=[o for o in scene_objects if o.sf.kind=='CLONER' and o.sf.wire_placeholder and not o.sf.source and o.sf.show_guides and o.visible_get()]
-    trackers=[(o,e) for o in scene_objects if o.sf.kind=='CLONER' and o.sf.show_guides and o.visible_get()
+    placeholders=[o for o in tools if o.sf.kind=='CLONER' and o.sf.wire_placeholder and not o.sf.source and o.sf.show_guides and o.visible_get()]
+    trackers=[(o,e) for o in tools if o.sf.kind=='CLONER' and o.sf.show_guides and o.visible_get()
               for e in o.sf.effects if e.layer_type=='TRACK' and e.enabled and e.track_target is not None]
     if not fields and not placeholders and not trackers:return
     import gpu
@@ -139,7 +136,7 @@ def draw():
             if coords:
                 batch=batch_for_shader(shader,'LINES',{'pos':coords});shader.bind();shader.uniform_float('color',(*__import__(__package__+'.icons',fromlist=['x']).PALETTE['CLONER'],1));batch.draw(shader)
         for owner,effect in trackers:
-            colour=(*__import__(__package__+'.icons',fromlist=['x']).PALETTE['EFFECT'],1.0 if owner.as_pointer() in selected else 0.45)
+            colour=(*__import__(__package__+'.icons',fromlist=['x']).PALETTE['EFFECT'],1.0 if runtime(owner) in selected else 0.45)
             centre=effect.track_target.matrix_world.translation
             coords=[]
             if effect.track_falloff or effect.track_as_field:
@@ -152,7 +149,7 @@ def draw():
             batch=batch_for_shader(shader,'LINES',{'pos':coords});shader.bind();shader.uniform_float('color',colour);batch.draw(shader)
         seen=set()
         for obj in fields:
-            key=obj.as_pointer();seen.add(key)
+            key=runtime(obj);seen.add(key)
             sig=_signature(obj)
             cached=CACHE.get(key)
             if cached is None or cached[0]!=sig:

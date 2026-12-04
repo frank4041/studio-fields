@@ -8,3 +8,15 @@ type = "add-on"
 blender_version_min = "5.1.0"
 license = ["SPDX:GPL-3.0-or-later"]
 tags = ["Animation", "Geometry Nodes", "Object"]
+
+[build]
+# Tests and local backups stay out of the packaged extension.
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/.git/",
+  "/.gitignore",
+  "/tests/",
+  "/_backup*/",
+  "*.zip",
+  "*.pyc",
+]

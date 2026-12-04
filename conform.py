@@ -32,6 +32,7 @@ def build(obj,controller,mod=None):
     if tree is None or tree.get('sf_conform_owner')!=obj or tree.get('sf_conform_controller')!=controller:
         tree=new_tree('SF Conform · '+obj.name);tree.interface.new_socket(name='Geometry',in_out='INPUT',socket_type='NodeSocketGeometry');tree.is_modifier=True;mod.node_group=tree
     tree['sf_conform_owner']=obj;tree['sf_conform_controller']=controller;tree['sf_conform_version']=1
+    from . import updates;updates.invalidate(obj,controller)  # controller -> owners map
     if tree.animation_data:tree.animation_data_clear()
     tree.nodes.clear();g=Graph(tree);inp=g.node('NodeGroupInput');out=g.node('NodeGroupOutput')
     if target:

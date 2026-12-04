@@ -395,13 +395,9 @@ def falloff_curve(g, t, kind):
 
 
 def falloff_value(t, kind):
-    """Python twin of falloff_curve, used by the viewport guides."""
-    t = min(max(t, 0.0), 1.0)
-    if kind == 'LINEAR':return t
-    if kind == 'EASE_IN':return t*t
-    if kind == 'EASE_OUT':return 1.0-(1.0-t)**2
-    if kind == 'EXPO':return (2.0**(10.0*t)-1.0)/1023.0
-    return t*t*(3.0-2.0*t)
+    """Python twin of falloff_curve. The maths lives in field_eval (one copy)."""
+    from .field_eval import falloff
+    return float(falloff(t, kind))
 
 
 def compose_rotation(g, base, delta, space='LOCAL'):
@@ -516,14 +512,71 @@ def link_group():
     return tree
 
 
+def solo_sync(obj):
+    """Keep each stack's `solo_any` (a switched-on Field in it is soloed) up to date. Field slots
+    read it with their own enabled/solo, so `enabled` stays live and animatable. Writes only
+    what changed. Returns True if any solo flag is set on obj.
+    Known gap: an animated `solo`, or animated `enabled` on the soloed Field, refreshes
+    `solo_any` only at the next callback or build."""
+    flagged=False
+    for e in obj.sf.effects:
+        fl=e.fields
+        want=any(l.solo and l.enabled and l.kind=='FIELD' for l in fl);flagged|=any(l.solo for l in fl)
+        if e.solo_any!=want:e.solo_any=want
+    return flagged
+
+
+SOLO_EXPR='e*max(s,1-a)'  # on, and soloed or no solo in the stack; a simple expression (no Python)
+
+
+def solo_driver(d,obj,path):
+    """Make driver `d` read a Field slot's on/off with solo applied."""
+    d.type='SCRIPTED';d.expression=SOLO_EXPR
+    while d.variables:d.variables.remove(d.variables[0])
+    stack=path.rsplit('.fields[',1)[0]
+    for name,p in (('e',path+'.enabled'),('s',path+'.solo'),('a',stack+'.solo_any')):
+        v=d.variables.new();v.name=name;v.type='SINGLE_PROP';v.targets[0].id=obj;v.targets[0].data_path=p
+
+
+_SOLO_OLD=_re.compile(r'^sf\.effects\[(\d+)\]\.fields\[(\d+)\]\.enabled$')
+
+
+def solo_retarget(obj):
+    """Graphs built before Solo existed read only `.enabled` for Field slots: turn those drivers
+    into the solo form, so old files obey solo at once, without a rebuild. Runs when a solo is set."""
+    effects=obj.sf.effects
+    for tree in bpy.data.node_groups:
+        ad=tree.animation_data
+        if ad is None or tree.library:continue
+        for fc in list(ad.drivers):
+            d=fc.driver
+            if d.expression!='v' or len(d.variables)!=1:continue
+            var=d.variables[0];t=var.targets[0]
+            if var.type!='SINGLE_PROP' or t.id!=obj:continue
+            m=_SOLO_OLD.match(t.data_path)
+            if not m:continue
+            i,j=int(m.group(1)),int(m.group(2))
+            if i<len(effects) and j<len(effects[i].fields) and effects[i].fields[j].kind=='FIELD':
+                solo_driver(d,obj,t.data_path[:-len('.enabled')])
+
+
+def any_solo(scene):
+    """Objects in the scene with a soloed Field link (for the panel note and Clear Solo)."""
+    return [o for o in scene.objects if any(l.solo for e in o.sf.effects for l in e.fields)]
+
+
 def blend_stack(g, obj, effect_index, position):
     effect = obj.sf.effects[effect_index]
+    solo_sync(obj)  # builds run from operators/the timer, so writing here is safe
     total = None
     active_count = 0.0
+    user_on = 0.0  # raw on/off, solo ignored: a soloed slot keyed off must not mean "none on"
     all_present = 1.0
     for i, layer in enumerate(effect.fields):
         path=f'sf.effects[{effect_index}].fields[{i}]'
         enabled=g.scalar(obj,path+'.enabled')
+        # Field slots: '1*v', not 'v', so solo_retarget never turns this raw read into solo form.
+        user_on=g.math('ADD',user_on,enabled if layer.kind!='FIELD' else g.scalar(obj,path+'.enabled','1*v'))
         if layer.kind!='FIELD':
             # Modifiers act on everything above them; they never gate presence.
             current=0.0 if total is None else total
@@ -546,8 +599,9 @@ def blend_stack(g, obj, effect_index, position):
             drive(lg.inputs['Alive'],'default_value',obj,path+'.alive')
         else:
             lg.inputs['Has Field'].default_value=0.0
-        for key,prop in (('Low','range_low'),('High','range_high'),('Output Min','out_min'),('Output Max','out_max'),('Weight','weight'),('Enabled','enabled')):
+        for key,prop in (('Low','range_low'),('High','range_high'),('Output Min','out_min'),('Output Max','out_max'),('Weight','weight')):
             drive(lg.inputs[key],'default_value',obj,path+'.'+prop)
+        solo_driver(lg.inputs['Enabled'].driver_add('default_value').driver,obj,path)
         lg.inputs['Blend'].default_value=LINK_BLENDS.index(layer.blend)
         g.feed(lg.inputs['Total'],0.0 if total is None else total);g.feed(lg.inputs['Count'],active_count);g.feed(lg.inputs['Present'],all_present)
         total=lg.outputs['Total'];active_count=lg.outputs['Count'];all_present=lg.outputs['Present']
@@ -555,7 +609,7 @@ def blend_stack(g, obj, effect_index, position):
     # slots are all switched off behaves the same (switching a layer off = it isn't there).
     if total is None:total=1.0
     else:
-        none_on=g.math('LESS_THAN',active_count,0.5)
+        none_on=g.math('LESS_THAN',user_on,0.5)
         total=g.math('ADD',g.math('MULTIPLY',total,g.math('SUBTRACT',1.0,none_on)),none_on)
     total=g.math('MULTIPLY',total,all_present)
     prefix = f'sf.effects[{effect_index}]'
@@ -881,7 +935,8 @@ def _code_hash():
     return _CODE_HASH
 
 
-_VOLATILE={'rna_type','needs_rebuild','axis_pending','sf_error','group','material_warning'}
+_VOLATILE={'rna_type','needs_rebuild','axis_pending','sf_error','group','material_warning',
+    'vp_mode','vp_axis','vp_position','vp_resolution','vp_points'}  # Value Preview is display only: never a rebuild
 
 
 def _state(pg,depth=0):

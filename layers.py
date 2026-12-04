@@ -134,7 +134,7 @@ def copy_settings(src,dst):
         clone=dst.fields.add()
         for prop in link.bl_rna.properties:
             key=prop.identifier
-            if key in {'rna_type','name','curve'} or prop.is_readonly:continue
+            if key in {'rna_type','name','curve','solo'} or prop.is_readonly:continue  # copies start unsoloed
             setattr(clone,key,getattr(link,key))
         # Copy, not share, a modifier curve so editing one layer cannot change another.
         if link.curve:clone.curve=link.curve.copy()

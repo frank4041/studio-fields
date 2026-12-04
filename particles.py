@@ -27,9 +27,11 @@ PMODS=[
     ('VORTEX','Vortex','FORCE_VORTEX','Swirl around an axis, pull in and lift','Motion'),
     ('ATTRACT','Attract','FORCE_MAGNETIC','Pull toward an object (negative pushes away)','Motion'),
     ('CURVE','Follow Curve','CON_FOLLOWPATH','Flow along curves inside a tube','Motion'),
+    ('FOLLOW','Follow Geometry','SNAP_FACE','Pull particles onto a mesh surface and let them slide along it','Motion'),
     ('COLLIDE','Collide','MOD_PHYSICS','Bounce off a floor or a mesh','Contact'),
     ('KILL','Kill','X','Remove particles: random chance or when slow','Contact'),
     ('FREEZE','Freeze','FREEZE','Stop particles where its Fields reach','Contact'),
+    ('STICKY','Sticky','PINNED','Particles that touch a mesh stick to it and ride along as it moves or deforms','Contact'),
     ('COLOR','Color','COLOR','Colour by life, speed, random or a Field','Look'),
     ('SCALE','Scale','FULLSCREEN_ENTER','Size by life, speed, random or a Field','Look'),
     ('SPIN','Spin','DRIVER_ROTATIONAL_DIFFERENCE','Spin, or point along the direction of travel','Look'),
@@ -49,6 +51,8 @@ DEFAULTS={
     'COLLIDE':dict(p_height=0.0,p_bounce=0.4,p_friction=0.1),
     'KILL':dict(p_amount=1.0,p_min=0.05),
     'FREEZE':dict(),
+    'FOLLOW':dict(p_amount=3.0,p_rate=4.0,p_height=0.0,p_radius=0.0,p_resolution=4096),
+    'STICKY':dict(p_amount=1.0,p_min=0.0,p_height=0.02),
     'COLOR':dict(p_color=(1.0,0.45,0.1,1.0)),
     'SCALE':dict(p_amount=5.0),
     'SPIN':dict(p_amount=0.5,p_random=0.5),
@@ -68,7 +72,7 @@ def pmod_icon(key):
     return 'PM_'+key if key in PMOD_LABEL else 'PMODIFIER'
 
 
-MOTION={'GRAVITY','WIND','TURBULENCE','DRAG','LIMIT','VORTEX','ATTRACT','CURVE'}
+MOTION={'GRAVITY','WIND','TURBULENCE','DRAG','LIMIT','VORTEX','ATTRACT','CURVE','FOLLOW'}
 
 
 # ---------------------------------------------------------------- starting points ("looks")
@@ -201,6 +205,32 @@ def curve_group(effect,create=True):
     return ng
 
 
+HELPER_PREFIXES=('.SF Ramp · ','.SF Curve · ')
+
+
+def repair_uids(objects=None):
+    """Shift+D / Alt+D copies a modifier's p_uid, so the copy would edit the original's ramp
+    and curve. The newer copy (higher session_uid) gets its own id and its own copies of the
+    helpers, and the emitters using it rebuild to read them. Runs on the timer when objects
+    were added and after a file load. Returns the modifiers that got a new id."""
+    if objects is None:
+        from .engine import sf_objects;objects=sf_objects()
+    pool=[o for o in objects if o.library is None and o.sf.kind=='PMODIFIER' and o.sf.effects and o.sf.effects[0].p_uid]
+    seen=set();changed=[]
+    for m in sorted(pool,key=lambda o:o.session_uid):
+        e=m.sf.effects[0]
+        if e.p_uid not in seen:seen.add(e.p_uid);continue
+        old=(ramp_group(e,False),curve_group(e,False))
+        e.p_uid='';_uid(e)
+        for ng,prefix in zip(old,HELPER_PREFIXES):
+            if ng is None:continue
+            c=ng.copy();c.name=prefix+e.p_uid;c.use_fake_user=True
+        changed.append(m)
+    for u in {u for m in changed for u in modifier_users(m)}:
+        build(u,force=True)  # its graph still points at the original's helpers
+    return changed
+
+
 # ---------------------------------------------------------------- small node helpers
 def sock(node,name,kind=None,out=False):
     for s in (node.outputs if out else node.inputs):
@@ -297,23 +327,17 @@ def noise(g,q,w,detail):
     return n.outputs['Color']
 
 
+def noise_kind(e):
+    """The modifier's noise type. Files from before the type list only stored the Curl switch."""
+    if e.is_property_set('p_noise_type'):return e.p_noise_type
+    return 'CURL' if e.p_curl else 'SIMPLEX'
+
+
 def turbulence_vector(g,obj,path,e,pos,seconds):
-    """A -1..1 flow vector at pos. Curl noise is divergence free: smooth swirls, no clumping."""
+    """A -1..1 flow vector at pos, shaped by the modifier's noise type (noise_types.py)."""
+    from .noise_types import flow
     P=lambda name,expr='v':g.scalar(obj,path+'.'+name,expr)
-    q=g.vector('SCALE',pos,P('p_scale','1/max(v,0.001)'))
-    w=g.math('MULTIPLY',seconds,P('p_speed'));det=P('p_detail')
-    if not e.p_curl:
-        return g.vector('SCALE',g.vector('SUBTRACT',noise(g,q,w,det),(0.5,0.5,0.5)),4.0)
-    h=0.05
-    n0=separate(g,noise(g,q,w,det))
-    nx=separate(g,noise(g,g.vector('ADD',q,(h,0,0)),w,det))
-    ny=separate(g,noise(g,g.vector('ADD',q,(0,h,0)),w,det))
-    nz=separate(g,noise(g,g.vector('ADD',q,(0,0,h)),w,det))
-    d=lambda a,b:g.math('SUBTRACT',a,b)
-    cx=g.math('SUBTRACT',d(ny[2],n0[2]),d(nz[1],n0[1]))
-    cy=g.math('SUBTRACT',d(nz[0],n0[0]),d(nx[2],n0[2]))
-    cz=g.math('SUBTRACT',d(nx[1],n0[1]),d(ny[0],n0[0]))
-    return g.vector('SCALE',combine(g,cx,cy,cz),2.0/h)
+    return flow(g,noise_kind(e),pos,seconds,P('p_scale','1/max(v,0.001)'),detail=P('p_detail'),speed=P('p_speed'))
 
 
 def links(obj):
@@ -468,7 +492,7 @@ def _build(g,obj):
         from . import forces
         f=forces.force_vector(g,obj,lpos,to_local_dir(vel),seconds)
         if f is not None:v=g.vector('ADD',v,g.vector('SCALE',to_world_dir(f),dt))
-    freeze=None;kills=[];collide=[];spin=None
+    freeze=None;kills=[];collide=[];spin=None;sticky=[];starts=[];held=None
     for i,layer,m,e in mods:
         t=e.pmod;path='sf.effects[0]'
         Q=lambda name,expr='v',m=m:g.scalar(m,'sf.effects[0].'+name,expr)
@@ -523,6 +547,59 @@ def _build(g,obj):
             v=vmix(g,v,desired,g.clamp(g.math('MULTIPLY',Q('p_rate'),wdt)))
             end=g.math('MULTIPLY',g.math('MULTIPLY',Q('p_kill_end'),g.math('GREATER_THAN',fac,0.995)),g.math('LESS_THAN',dist,g.math('ADD',Q('p_radius'),0.05)))
             kills.append(g.math('MULTIPLY',end,g.math('GREATER_THAN',w,0.001)))
+        elif t=='FOLLOW':
+            if e.p_object is None or e.p_object.type!='MESH':continue
+            cgeo=geometry_of(obj_info(e.p_object,'Follow geometry'))
+            if e.p_follow_mode=='FORM':
+                # Spots spread evenly over the surface (fixed seed: the same spots every frame, and they
+                # move with the mesh). Each particle keeps one spot, picked from its ID.
+                tri=g.node('GeometryNodeTriangulate');g.feed(tri.inputs[0],cgeo)
+                area=g.node('GeometryNodeAttributeStatistic','Surface area',data_type='FLOAT',domain='FACE')
+                g.feed(area.inputs['Geometry'],tri.outputs[0]);g.feed(area.inputs['Attribute'],g.node('GeometryNodeInputMeshFaceArea').outputs[0])
+                dist=g.node('GeometryNodeDistributePointsOnFaces','Surface spots',distribute_method='RANDOM')
+                g.feed(dist.inputs['Mesh'],tri.outputs[0]);g.feed(dist.inputs['Density'],g.math('DIVIDE',Q('p_resolution'),g.math('MAXIMUM',area.outputs['Sum'],1e-6)))
+                dist.inputs['Seed'].default_value=i*31+7
+                spots=dist.outputs['Points']
+                size=g.node('GeometryNodeAttributeDomainSize','Spot count',component='POINTCLOUD');g.feed(size.inputs[0],spots)
+                pick=rand(g,'INT',0,g.math('SUBTRACT',size.outputs['Point Count'],1),i*53+11,pid,'Spot')
+                spot=sample_index(g,spots,g.node('GeometryNodeInputPosition').outputs[0],pick)
+                snorm=sample_index(g,spots,dist.outputs['Normal'],pick)
+                target=g.vector('ADD',spot,g.vector('SCALE',snorm,Q('p_height')))
+                to=g.vector('SUBTRACT',target,pos)
+                # Arrive: speed proportional to the distance left, so particles ease in and settle.
+                desired=g.vector('SCALE',to,Q('p_amount'))
+                if e.p_form_start=='OBJECT':
+                    # Travel over the surface, not through the mesh: also pull toward the nearest surface point.
+                    px=g.node('GeometryNodeProximity','Nearest surface (form)',target_element='FACES')
+                    g.feed(px.inputs['Geometry'],tri.outputs[0]);g.feed(px.inputs['Sample Position'],pos)
+                    desired=g.vector('ADD',desired,g.vector('SCALE',g.vector('SUBTRACT',px.outputs['Position'],pos),g.math('MULTIPLY',Q('p_amount'),3.0)))
+                reach=g.math('MAXIMUM',g.math('LESS_THAN',Q('p_radius'),1e-6),g.math('LESS_THAN',g.vector('LENGTH',to),Q('p_radius')))
+                v=vmix(g,v,desired,g.clamp(g.math('MULTIPLY',g.math('MULTIPLY',Q('p_rate'),wdt),reach)))
+                if e.p_hold:
+                    arrived=g.math('MULTIPLY',g.math('LESS_THAN',g.vector('LENGTH',to),g.math('MAXIMUM',g.math('MULTIPLY',read(g,'sf_size'),2.0),0.02)),g.math('GREATER_THAN',w,0.001))
+                    held=arrived if held is None else g.math('MAXIMUM',held,arrived)
+                # Newborns jump to a random point around their own spot (spherical cloud, denser near the spot).
+                off=g.vector('SCALE',unit_random(g,i*71.0,pid,5),g.math('MULTIPLY',Q('p_scatter'),rand(g,'FLOAT',0.0,1.0,i*71+9,pid,'Scatter radius')))
+                if e.p_form_start=='OBJECT':
+                    # Born at another random spot on the mesh, then flow to its own.
+                    other=rand(g,'INT',0,g.math('SUBTRACT',size.outputs['Point Count'],1),i*53+29,pid,'Birth spot')
+                    starts.append((g.vector('ADD',sample_index(g,spots,g.node('GeometryNodeInputPosition').outputs[0],other),off),g.math('GREATER_THAN',w,0.001)))
+                else:
+                    starts.append((g.vector('ADD',target,off),g.math('MULTIPLY',g.math('GREATER_THAN',Q('p_scatter'),1e-6),g.math('GREATER_THAN',w,0.001))))
+                continue
+            prox=g.node('GeometryNodeProximity','Nearest surface (follow)',target_element='FACES')
+            g.feed(prox.inputs['Geometry'],cgeo);g.feed(prox.inputs['Sample Position'],pos)
+            ns=g.node('GeometryNodeSampleNearestSurface','Surface normal (follow)',data_type='FLOAT_VECTOR')
+            g.feed(ns.inputs['Mesh'],cgeo);g.feed(sock(ns,'Value','VECTOR'),g.node('GeometryNodeInputNormal').outputs[0]);g.feed(ns.inputs['Sample Position'],pos)
+            n=g.vector('NORMALIZE',sock(ns,'Value','VECTOR',out=True))
+            target=g.vector('ADD',prox.outputs['Position'],g.vector('SCALE',n,Q('p_height')))
+            to=g.vector('SUBTRACT',target,pos)
+            # Keep the speed along the surface, swap the part across it for a pull onto the surface.
+            vt=g.vector('SUBTRACT',v,g.vector('SCALE',n,g.vector('DOT_PRODUCT',v,n)))
+            desired=g.vector('ADD',vt,g.vector('SCALE',to,Q('p_amount')))
+            reach=g.math('MAXIMUM',g.math('LESS_THAN',Q('p_radius'),1e-6),g.math('LESS_THAN',prox.outputs['Distance'],Q('p_radius')))
+            v=vmix(g,v,desired,g.clamp(g.math('MULTIPLY',g.math('MULTIPLY',Q('p_rate'),wdt),reach)))
+        elif t=='STICKY':sticky.append((i,e,w,m))
         elif t=='FREEZE':
             keep=g.math('SUBTRACT',1.0,g.clamp(w))
             freeze=keep if freeze is None else g.math('MULTIPLY',freeze,keep)
@@ -539,7 +616,9 @@ def _build(g,obj):
             step=g.vector('SCALE',axis,g.math('MULTIPLY',rate,wdt))
             spin=step if spin is None else g.vector('ADD',spin,step)
     if freeze is not None:v=g.vector('SCALE',v,freeze)
+    if sticky:v=g.vector('SCALE',v,g.math('SUBTRACT',1.0,read(g,'sf_stuck')))
     state=store(g,prev,'velocity',v,'FLOAT_VECTOR')
+    if held is not None:state=store(g,state,'sf_hold',g.math('MAXIMUM',read(g,'sf_hold'),held))
     setp=g.node('GeometryNodeSetPosition','Integrate');g.feed(setp.inputs['Geometry'],state)
     g.feed(setp.inputs['Offset'],g.vector('SCALE',read(g,'velocity','FLOAT_VECTOR'),dt));state=setp.outputs[0]
     if spin is not None:state=store(g,state,'sf_spin',g.vector('ADD',read(g,'sf_spin','FLOAT_VECTOR'),spin),'FLOAT_VECTOR')
@@ -569,7 +648,42 @@ def _build(g,obj):
         state=store(g,state,'velocity',vmix(g,cv,bounced,incoming),'FLOAT_VECTOR')
         push=g.node('GeometryNodeSetPosition','Push out of '+('collider' if e.p_collide_mode=='OBJECT' else 'floor'))
         g.feed(push.inputs['Geometry'],state);g.feed(push.inputs['Offset'],g.vector('SCALE',n,g.math('MULTIPLY',g.math('MULTIPLY',sd,-1.0),hit)));state=push.outputs[0]
-    state=store(g,state,'sf_age',g.math('ADD',read(g,'sf_age'),dt))
+    for i,e,w,m in sticky:
+        if e.p_object is None or e.p_object.type!='MESH':continue
+        Q=lambda name,expr='v',m=m:g.scalar(m,'sf.effects[0].'+name,expr)
+        info=obj_info(e.p_object,'Sticky surface');cgeo=geometry_of(info)
+        # Directions follow the mesh object's transform (identity when it is already baked into the geometry).
+        T=info.outputs['Transform'] if world else None
+        def rot(vec,inverse=False,T=T):
+            if T is None:return vec
+            mat=T
+            if inverse:iv=g.node('FunctionNodeInvertMatrix');g.feed(iv.inputs[0],T);mat=iv.outputs['Matrix']
+            n=g.node('FunctionNodeTransformDirection','Sticky '+('into mesh' if inverse else 'out of mesh'));g.feed(n.inputs[0],vec);g.feed(n.inputs[1],mat);return n.outputs[0]
+        def face_centre(index):
+            n=g.node('GeometryNodeSampleIndex','Stuck face centre',data_type='FLOAT_VECTOR',domain='FACE')
+            g.feed(n.inputs['Geometry'],cgeo);g.feed(sock(n,'Value','VECTOR'),g.node('GeometryNodeInputPosition').outputs[0]);g.feed(n.inputs['Index'],index)
+            return sock(n,'Value','VECTOR',out=True)
+        p=g.node('GeometryNodeInputPosition').outputs[0];cv=read(g,'velocity','FLOAT_VECTOR');stuck=read(g,'sf_stuck')
+        prox=g.node('GeometryNodeProximity','Nearest surface (sticky)',target_element='FACES')
+        g.feed(prox.inputs['Geometry'],cgeo);g.feed(prox.inputs['Sample Position'],p)
+        nf=g.node('GeometryNodeSampleNearest','Nearest face',domain='FACE');g.feed(nf.inputs['Geometry'],cgeo);g.feed(nf.inputs['Sample Position'],p)
+        reach=g.math('ADD',g.math('ADD',read(g,'sf_size'),Q('p_height')),g.math('MULTIPLY',g.vector('LENGTH',cv),dt))
+        touch=g.math('MULTIPLY',g.math('LESS_THAN',prox.outputs['Distance'],reach),g.math('GREATER_THAN',w,0.001))
+        lucky=g.math('LESS_THAN',rand(g,'FLOAT',0.0,1.0,i*313.0+5,pid,'Stick chance'),Q('p_amount'))
+        new=g.math('MULTIPLY',g.math('MULTIPLY',touch,lucky),g.math('LESS_THAN',stuck,0.5))
+        face=mix(g,read(g,'sf_stick_face'),nf.outputs['Index'],new)
+        state=store(g,state,'sf_stick_face',face,'INT')
+        # Offset from the face centre, kept in the mesh's own orientation so it turns with the mesh.
+        off=rot(g.vector('SUBTRACT',prox.outputs['Position'],face_centre(read(g,'sf_stick_face','INT'))),inverse=True)
+        state=store(g,state,'sf_stick_off',vmix(g,read(g,'sf_stick_off','FLOAT_VECTOR'),off,new),'FLOAT_VECTOR')
+        release=g.math('LESS_THAN',rand(g,'FLOAT',0.0,1.0,g.math('ADD',frame,i*977.0),pid,'Release chance'),g.math('MULTIPLY',Q('p_min'),dt))
+        now=g.math('MULTIPLY',g.math('MAXIMUM',stuck,new),g.math('SUBTRACT',1.0,release))
+        state=store(g,state,'sf_stuck',now)
+        ride=g.vector('ADD',face_centre(read(g,'sf_stick_face','INT')),rot(read(g,'sf_stick_off','FLOAT_VECTOR')))
+        sp=g.node('GeometryNodeSetPosition','Ride the mesh');g.feed(sp.inputs['Geometry'],state);g.feed(sp.inputs['Selection'],g.math('GREATER_THAN',read(g,'sf_stuck'),0.5))
+        g.feed(sp.inputs['Position'],ride);state=sp.outputs[0]
+        state=store(g,state,'velocity',g.vector('SCALE',read(g,'velocity','FLOAT_VECTOR'),g.math('SUBTRACT',1.0,read(g,'sf_stuck'))),'FLOAT_VECTOR')
+    state=store(g,state,'sf_age',g.math('ADD',read(g,'sf_age'),g.math('MULTIPLY',dt,g.math('SUBTRACT',1.0,read(g,'sf_hold')))))
     dead=g.math('GREATER_THAN',read(g,'sf_age'),read(g,'sf_life'))
     for k in kills:dead=g.math('MAXIMUM',dead,k)
     alive=delete(g,state,dead)
@@ -685,6 +799,10 @@ def _build(g,obj):
         b=store(g,b,'sf_id',rand(g,'INT',0,1<<30,g.math('ADD',seed,5.0),idx,'Particle ID'),'INT')
         if s.emit_color_mode=='SINGLE':b=store(g,b,'sf_color',g.driven_vector(obj,'sf.emit_color'),'FLOAT_COLOR')
         elif color_src is not None:b=store(g,b,'sf_color',color_src,'FLOAT_COLOR')
+        # Follow Geometry (Form Shape) places its particles the moment they are born.
+        for start,on in starts:
+            sp=g.node('GeometryNodeSetPosition','Start on the shape');g.feed(sp.inputs['Geometry'],b);g.feed(sp.inputs['Selection'],on);g.feed(sp.inputs['Position'],start);b=sp.outputs[0]
+            b=store(g,b,'velocity',g.vector('SCALE',read(g,'velocity','FLOAT_VECTOR'),g.math('SUBTRACT',1.0,on)),'FLOAT_VECTOR')
         state=join(g,alive,b)
     else:state=alive
     g.feed(sim_out.inputs['Geometry'],state)
@@ -846,6 +964,11 @@ def pm_mesh(kind):
         segs+=[((0.5,0,0),(0.4,0,0.08)),((0.5,0,0),(0.4,0,-0.08))]
     elif kind=='KILL':
         parts.append(_circle(0.3));segs+=[((-0.2,-0.2,0),(0.2,0.2,0)),((-0.2,0.2,0),(0.2,-0.2,0))]
+    elif kind=='FOLLOW':
+        parts.append(_polyline([(-0.5+i/10,0,0.15*math.cos((i/10-0.5)*math.pi)) for i in range(11)]))
+        segs+=[((0,0,0.5),(0,0,0.2)),((0,0,0.2),(0.07,0,0.3)),((0,0,0.2),(-0.07,0,0.3))]
+    elif kind=='STICKY':
+        parts.append(_circle(0.12,0.12));segs+=[((-0.4,0,0),(0.4,0,0)),((0,0,0.6),(0,0,0.28))]
     elif kind=='FREEZE':
         for a in range(0,180,60):
             c,s_=0.3*math.cos(math.radians(a)),0.3*math.sin(math.radians(a));segs.append(((-c,-s_,0),(c,s_,0)))
@@ -911,8 +1034,18 @@ def link_modifier(obj,m,index=None):
     l['sf_linked']=True
     if m.sf.effects:l.pmod=m.sf.effects[0].pmod
     i=len(s.effects)-1
-    if index is not None:i=move_modifier(obj,i,index)
+    if index is not None:
+        try:i=move_modifier(obj,i,index)
+        except ValueError:pass  # NLA tracks lock the layer order: the slot stays at the bottom
     return i
+
+
+NLA_NOTE=' was added at the bottom: NLA tracks lock the order of this stack'
+
+
+def _bottom(obj,want,got):
+    """True when link_modifier could not put the slot where it was asked (NLA lock)."""
+    return want is not None and got>max(1,want) and got==len(obj.sf.effects)-1
 
 
 def unlink_modifier(obj,index):
@@ -1122,15 +1255,16 @@ class SF_OT_emitter_bake(bpy.types.Operator):
         with context.temp_override(selected_objects=[obj],active_object=obj,object=obj):
             if self.free:bpy.ops.object.simulation_nodes_cache_delete(selected=True)
             else:bpy.ops.object.simulation_nodes_cache_bake(selected=True)
+        from .stack import note_bake;note_bake(context,obj,not self.free)  # the Stack's bake icon
         return {'FINISHED'}
 
 
 class SF_OT_pmod_add(bpy.types.Operator):
     bl_idname='studio_fields.pmod_add';bl_label='Add Particle Modifier'
-    bl_description='Add a modifier object. Selected emitters use it straight away, at the bottom of their stack'
+    bl_description='Add a modifier object. Selected emitters use it straight away, below their selected modifier'
     bl_options={'REGISTER','UNDO'}
     kind:EnumProperty(items=PMOD_ITEMS)
-    emitter_name:StringProperty()
+    emitter_name:StringProperty()  # only the Scene Stack's Add menu sets it
     @classmethod
     def description(cls,context,props):
         return next((d for k,_,_,d,_ in PMODS if k==props.kind),cls.bl_description)+'. Selected emitters use it straight away'
@@ -1138,7 +1272,10 @@ class SF_OT_pmod_add(bpy.types.Operator):
         targets=[_emitter(context,self.emitter_name)] if self.emitter_name else target_emitters(context)
         targets=[t for t in targets if t is not None]
         m=make_modifier(context,self.kind,near=targets[0] if targets else None)
-        for t in targets:link_modifier(t,m);build(t,force=True)
+        for t in targets:
+            want=insert_index(t,context,bool(self.emitter_name));got=link_modifier(t,m,want)
+            if _bottom(t,want,got):self.report({'INFO'},m.name+NLA_NOTE)
+            t.sf.ui_pmod_active=m;build(t,force=True)
         activate(context,m)
         if not targets:self.report({'INFO'},m.name+' added. Select emitters and click Add to Selected Emitters to use it')
         return {'FINISHED'}
@@ -1152,7 +1289,9 @@ class SF_OT_pmod_link(bpy.types.Operator):
     def execute(self,context):
         e=_emitter(context,self.emitter_name);m=bpy.data.objects.get(self.modifier_name)
         if not e or not m:return {'CANCELLED'}
-        link_modifier(e,m);build(e,force=True);return {'FINISHED'}
+        want=insert_index(e);got=link_modifier(e,m,want)
+        if _bottom(e,want,got):self.report({'INFO'},m.name+NLA_NOTE)
+        e.sf.ui_pmod_active=m;build(e,force=True);return {'FINISHED'}
 
 
 class SF_OT_pmod_to_selected(bpy.types.Operator):
@@ -1204,8 +1343,10 @@ class SF_OT_pmod_remove(bpy.types.Operator):
     def execute(self,context):
         obj=_emitter(context,self.emitter_name)
         if not obj:return {'CANCELLED'}
+        before=links(obj)
         try:unlink_modifier(obj,self.index)
         except ValueError as exc:self.report({'WARNING'},str(exc));return {'CANCELLED'}
+        after_unlink(obj,before,self.index)
         build(obj,force=True);return {'FINISHED'}
 
 
@@ -1221,7 +1362,7 @@ class SF_OT_emitter_use_map(bpy.types.Operator):
 
 
 class SF_MT_particle_modifiers(bpy.types.Menu):
-    bl_label='Add Particle Modifier';bl_idname='SF_MT_particle_modifiers'
+    bl_label='Add Particle Modifier';bl_idname='SF_MT_particle_modifiers';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         from .ui import iv
         row=self.layout.row()
@@ -1232,7 +1373,7 @@ class SF_MT_particle_modifiers(bpy.types.Menu):
 
 
 class SF_MT_particle_modifiers_link(bpy.types.Menu):
-    bl_label='Use Existing Modifier';bl_idname='SF_MT_particle_modifiers_link'
+    bl_label='Use Existing Modifier';bl_idname='SF_MT_particle_modifiers_link';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         from .ui import iv
         obj=_emitter(context)
@@ -1331,7 +1472,7 @@ def draw_modifier(layout,m,e):
         col.prop(e,'p_amount',text='Wind Speed');col.prop(e,'p_rate',text='Grip');note(col,'Blows along the arrow. Rotate this object to aim it.')
     elif t=='TURBULENCE':
         col.row(align=True).prop(e,'p_turb_mode',expand=True)
-        col.prop(e,'p_curl',text='Curl (smooth swirls, no clumping)')
+        col.prop(e,'p_noise_type')
         col.prop(e,'p_amount',text='Strength' if e.p_turb_mode=='FORCE' else 'Flow Speed')
         if e.p_turb_mode=='FLOW':col.prop(e,'p_rate',text='Grip')
         c=col.column(align=True);c.prop(e,'p_scale',text='Size');c.prop(e,'p_detail');c.prop(e,'p_speed',text='Evolve Speed')
@@ -1361,6 +1502,17 @@ def draw_modifier(layout,m,e):
         if e.p_kill_mode=='SLOW':col.prop(e,'p_min',text='Below Speed')
         else:col.prop(e,'p_amount',text='Chance per Second')
         note(col,'Add a Field to kill only inside a region.')
+    elif t=='FOLLOW':
+        col.prop(e,'p_object',text='Mesh')
+        if e.p_object is None or e.p_object.type!='MESH':note(col,'Pick a mesh object to follow.')
+        col.row(align=True).prop(e,'p_follow_mode',expand=True)
+        c=col.column(align=True);c.prop(e,'p_amount',text='Speed' if e.p_follow_mode=='FORM' else 'Pull to Surface');c.prop(e,'p_rate',text='Grip');c.prop(e,'p_height',text='Offset');c.prop(e,'p_radius',text='Reach (0 = everywhere)')
+        if e.p_follow_mode=='FORM':col.row(align=True).prop(e,'p_form_start',expand=True);col.prop(e,'p_hold');col.prop(e,'p_scatter');col.prop(e,'p_resolution',text='Surface Spots')
+    elif t=='STICKY':
+        col.prop(e,'p_object',text='Mesh')
+        if e.p_object is None or e.p_object.type!='MESH':note(col,'Pick a mesh object to stick to.')
+        c=col.column(align=True);c.prop(e,'p_amount',text='Stick Chance',slider=True);c.prop(e,'p_min',text='Release per Second');c.prop(e,'p_height',text='Contact Distance')
+        note(col,'Stuck particles ride the mesh as it moves, turns or deforms.')
     elif t=='FREEZE':note(col,'Particles stop wherever this modifier\'s Fields reach. Without Fields everything stops; animate Strength to release them.')
     elif t in {'COLOR','SCALE'}:
         prop='p_color_mode' if t=='COLOR' else 'p_scale_mode'
@@ -1391,14 +1543,13 @@ def draw_modifier_object(layout,context,m):
     e=m.sf.effects[0] if m.sf.effects else None
     if e is None:return
     box=section(layout,'pmod_main',PMOD_LABEL.get(e.pmod,'Modifier'))
-    if box:
-        box.prop(e,'strength',slider=True,text='Influence')
-        draw_modifier(box,m,e)
+    if box:draw_modifier_settings(box,m,e)
     users=modifier_users(m)
     box=section(layout,'pmod_users','Used By')
     if box:
-        if not users:note(box,'No emitter uses it yet. Select emitters and click Add to Selected Emitters.')
+        if not users:note(box,'No emitter uses it yet. Pick one below, or select emitters and click Add to Selected Emitters.')
         for u in users:box.operator('studio_fields.select_owner',text=u.name,**iv('PARTICLES')).object_name=u.name
+        box.prop(m.sf,'ui_pick_emitter',text='Add',icon='PARTICLES')
         box.operator('studio_fields.pmod_to_selected',text='Add to Selected Emitters',icon='ADD').modifier_name=m.name
     if not e.fields:note(layout,'No Fields: it acts on every particle. Add a Field in the Fields tab to choose where.')
 
@@ -1412,13 +1563,15 @@ def draw_dynamics(layout,obj):
         mods=links(obj)
         if not mods:note(box,'No modifiers: particles fly straight from birth. Add Gravity, Turbulence, Collide... They run top to bottom.')
         col=box.column(align=True)
+        sel=active_link(obj)
         for n,(i,l,m,e) in enumerate(mods):
             row=col.row(align=True)
             row.prop(l,'enabled',text='',icon='HIDE_OFF' if l.enabled else 'HIDE_ON',emboss=False)
             sub=row.row(align=True);sub.active=l.enabled and e.enabled
-            sub.operator('studio_fields.select_owner',text=m.name,**iv(pmod_icon(e.pmod))).object_name=m.name
+            o=sub.operator('studio_fields.pmod_active',text=m.name,depress=sel is not None and sel[2]==m,**iv(pmod_icon(e.pmod)));o.emitter_name=obj.name;o.modifier_name=m.name
             if e.fields:sub.label(text='',icon='MOD_VERTEX_WEIGHT')
             if len(modifier_users(m))>1:sub.label(text='',icon='LINKED')
+            row.operator('studio_fields.select_owner',text='',icon='RESTRICT_SELECT_OFF',emboss=False).object_name=m.name
             up=row.row(align=True);up.enabled=n>0
             o=up.operator('studio_fields.pmod_move',text='',icon='TRIA_UP',emboss=False);o.emitter_name=obj.name;o.index=i;o.direction=-1
             dn=row.row(align=True);dn.enabled=n<len(mods)-1
@@ -1427,6 +1580,8 @@ def draw_dynamics(layout,obj):
         row=box.row(align=True)
         row.menu('SF_MT_particle_modifiers',text='Add Modifier',icon='ADD')
         row.menu('SF_MT_particle_modifiers_link',text='Use Existing',icon='LINKED')
+        box.prop(s,'ui_pick_modifier',text='Use',icon='LINKED')
+        draw_selected_modifier(layout,obj,sel,bool(mods))
     box=section(layout,'emit_forces','Scene Forces',True)
     if box:
         box.prop(s,'emit_forces',text='React to Force Fields')
@@ -1454,13 +1609,181 @@ def draw_display(layout,obj):
         box.prop(s,'emit_local',text='Move with Emitter')
 
 
+# ---------------------------------------------------------------- particle panel: selection, insert, reset, pick
+# Its operators (PUI_CLASSES) are registered with CLASSES at the end of this file.
+def _alive(o):
+    try:return bool(o.users_scene)
+    except ReferenceError:return False
+
+
+def active_link(obj):
+    """(layer index, layer, modifier, settings) of the emitter's selected modifier row, or None."""
+    m=obj.sf.ui_pmod_active
+    if m is None:return None
+    return next((t for t in links(obj) if t[2]==m),None)
+
+
+def insert_index(obj,context=None,stack_row=False):
+    """Where a modifier added to this emitter goes: below the Scene Stack's selected modifier row
+    of this emitter (stack_row), else below the emitter's selected modifier, else None = bottom."""
+    mods=links(obj)
+    if stack_row and context is not None:
+        try:
+            from .stack import current
+            it=current(context)
+        except Exception:it=None
+        if it is not None and it.kind=='PMOD' and it.gowner==obj:
+            hit=next((i for i,_,m,_ in mods if m==it.ctrl),None)
+            if hit is None and it.key.isdigit() and int(it.key) in [i for i,_,_,_ in mods]:hit=int(it.key)
+            if hit is not None:return hit+1
+    a=active_link(obj)
+    return a[0]+1 if a else None
+
+
+def after_unlink(obj,before,index):
+    """The removed row was the selected one: select the row that took its place, else the one above."""
+    gone=next((m for i,_,m,_ in before if i==index),None)
+    if gone is None or obj.sf.ui_pmod_active!=gone:return
+    n=[i for i,_,_,_ in before].index(index);mods=links(obj)
+    obj.sf.ui_pmod_active=mods[min(n,len(mods)-1)][2] if mods else None
+
+
+def pmod_poll(self,obj):return obj.sf.kind=='PMODIFIER' and _alive(obj)
+
+
+def pick_emitter_poll(self,obj):
+    m=self.id_data
+    return obj.sf.kind=='EMITTER' and _alive(obj) and not any(x==m for _,_,x,_ in links(obj))
+
+
+def pick_modifier_poll(self,obj):
+    em=self.id_data
+    return obj.sf.kind=='PMODIFIER' and bool(obj.sf.effects) and _alive(obj) and em.sf.kind=='EMITTER' and not any(x==obj for _,_,x,_ in links(em))
+
+
+def _queue_build(em):
+    # Callbacks never rebuild: flag it, the update timer rebuilds.
+    from . import updates
+    em.sf.needs_rebuild=True;updates.mark(em)
+
+
+def pick_emitter(self,context):
+    """Modifier's 'Used By' field: the picked emitter starts using this modifier, then the field clears."""
+    em=self.ui_pick_emitter
+    if em is None:return
+    self.ui_pick_emitter=None
+    m=self.id_data
+    if m.sf.kind!='PMODIFIER' or not m.sf.effects or em.sf.kind!='EMITTER':return
+    link_modifier(em,m,insert_index(em));em.sf.ui_pmod_active=m;_queue_build(em)
+
+
+def pick_modifier(self,context):
+    """Emitter's 'Use' field: link the picked modifier below the selected one, then the field clears."""
+    m=self.ui_pick_modifier
+    if m is None:return
+    self.ui_pick_modifier=None
+    em=self.id_data
+    if em.sf.kind!='EMITTER' or m.sf.kind!='PMODIFIER' or not m.sf.effects:return
+    link_modifier(em,m,insert_index(em));em.sf.ui_pmod_active=m;_queue_build(em)
+
+
+def reset_ramp(effect):
+    """The ramp make_modifier starts with: white to the modifier's colour, linear."""
+    ng=ramp_group(effect);r=ng.nodes['Ramp'].color_ramp
+    while len(r.elements)>2:r.elements.remove(r.elements[-1])
+    if len(r.elements)<2:r.elements.new(1.0)
+    r.color_mode='RGB';r.interpolation='LINEAR'
+    r.elements[0].position=0.0;r.elements[0].color=(1,1,1,1)
+    r.elements[1].position=1.0;r.elements[1].color=tuple(effect.p_color)
+    ng.update_tag()
+
+
+def reset_curve(effect):
+    """The curve make_modifier starts with: 1 at birth down to 0."""
+    ng=curve_group(effect);cm=ng.nodes['Curve'].mapping;crv=cm.curves[0]
+    while len(crv.points)>2:crv.points.remove(crv.points[-1])
+    crv.points[0].location=(0.0,1.0);crv.points[1].location=(1.0,0.0)
+    for p in crv.points:p.handle_type='AUTO'
+    cm.update();ng.update_tag()
+
+
+def reset_modifier(m):
+    """Back to its kind's defaults. Keeps transform, name, picked objects, Fields and which emitters use it."""
+    e=m.sf.effects[0];kind=e.pmod
+    for p in e.bl_rna.properties:
+        k=p.identifier
+        if not k.startswith('p_') or k in {'p_uid','p_modifier'} or p.is_readonly or p.type in {'POINTER','COLLECTION'}:continue
+        v=tuple(p.default_array) if getattr(p,'is_array',False) else p.default
+        try:
+            if (tuple(getattr(e,k)) if getattr(p,'is_array',False) else getattr(e,k))!=v:setattr(e,k,v)
+        except (TypeError,ValueError):pass
+    for k,v in DEFAULTS.get(kind,{}).items():setattr(e,k,v)
+    e.strength=1.0;e.enabled=True
+    if kind=='COLOR' or ramp_group(e,False) is not None:reset_ramp(e)
+    if kind=='SCALE' or curve_group(e,False) is not None:reset_curve(e)
+    for u in modifier_users(m):build(u);u.update_tag()
+
+
+class SF_OT_pmod_active(bpy.types.Operator):
+    bl_idname='studio_fields.pmod_active';bl_label='Edit Modifier'
+    bl_description='Edit this modifier here, under the stack. New modifiers go below it'
+    bl_options={'UNDO','INTERNAL'}
+    emitter_name:StringProperty();modifier_name:StringProperty()
+    def execute(self,context):
+        obj=_emitter(context,self.emitter_name);m=bpy.data.objects.get(self.modifier_name)
+        if not obj or not m:return {'CANCELLED'}
+        obj.sf.ui_pmod_active=None if obj.sf.ui_pmod_active==m else m  # click again to close
+        return {'FINISHED'}
+
+
+class SF_OT_pmod_reset(bpy.types.Operator):
+    bl_idname='studio_fields.pmod_reset';bl_label='Reset to Defaults'
+    bl_description='Put every setting of this modifier back to its default, ramp and curve too. Keeps its place, name and the emitters using it'
+    bl_options={'REGISTER','UNDO'}
+    modifier_name:StringProperty()
+    def execute(self,context):
+        m=bpy.data.objects.get(self.modifier_name)
+        if not m or m.sf.kind!='PMODIFIER' or not m.sf.effects:return {'CANCELLED'}
+        reset_modifier(m);return {'FINISHED'}
+
+
+PUI_CLASSES=(SF_OT_pmod_active,SF_OT_pmod_reset)
+
+
+def draw_modifier_settings(layout,m,e):
+    """Influence, presets and reset, then the modifier's own settings."""
+    row=layout.row(align=True)
+    row.prop(e,'strength',slider=True,text='Influence')
+    try:
+        from . import pmod_presets;pmod_presets.draw_button(row,m,e)
+    except ImportError:pass
+    row.operator('studio_fields.pmod_reset',text='',icon='LOOP_BACK').modifier_name=m.name
+    draw_modifier(layout,m,e)
+
+
+def draw_selected_modifier(layout,obj,sel,any_mods):
+    """The selected row's settings, under the emitter's stack."""
+    from .ui import section, note, iv
+    if sel is None:
+        if any_mods:note(layout,'Click a modifier to edit it here.')
+        return
+    i,l,m,e=sel
+    box=section(layout,'emit_modifier_edit','Selected Modifier')
+    if box is None:return
+    row=box.row(align=True);row.label(text=m.name,**iv(pmod_icon(e.pmod)))
+    row.operator('studio_fields.select_owner',text='',icon='RESTRICT_SELECT_OFF').object_name=m.name
+    n=len(modifier_users(m))
+    if n>1:box.label(text=f'Shared by {n} emitters: changes affect all of them',icon='LINKED')
+    draw_modifier_settings(box,m,e)
+
+
 def add_menu(self,context):
     from .ui import iv
     self.layout.menu('SF_MT_emitters',**iv('PARTICLES'))
 
 
 CLASSES=(SF_OT_add_emitter,SF_OT_emitter_preset,SF_OT_emitter_bake,SF_OT_emitter_use_map,SF_OT_pmod_add,SF_OT_pmod_link,SF_OT_pmod_to_selected,
-         SF_OT_pmod_select,SF_OT_pmod_move,SF_OT_pmod_remove,SF_MT_particle_modifiers,SF_MT_particle_modifiers_link,SF_MT_emitters)
+         SF_OT_pmod_select,SF_OT_pmod_move,SF_OT_pmod_remove,SF_MT_particle_modifiers,SF_MT_particle_modifiers_link,SF_MT_emitters)+PUI_CLASSES
 
 
 def register():

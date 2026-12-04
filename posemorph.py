@@ -84,6 +84,7 @@ def build(obj, controller, mod=None):
         mod.node_group = tree
     tree[OWNER] = obj
     tree[KEY] = controller
+    from . import updates; updates.invalidate(obj, controller)  # controller -> owners map
     tree['sf_posemorph_version'] = 1
     if tree.animation_data:
         tree.animation_data_clear()

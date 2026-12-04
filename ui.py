@@ -208,7 +208,7 @@ class SF_OT_convert_to_effectors(bpy.types.Operator):
 
 
 class SF_MT_effectors_new(bpy.types.Menu):
-    bl_label='Add Effector';bl_idname='SF_MT_effectors_new'
+    bl_label='Add Effector';bl_idname='SF_MT_effectors_new';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         for k,n in EFFECTOR_TYPES:self.layout.operator('studio_fields.add_effector',text=n,icon=EFFECTOR_ICON[k]).kind=k
 
@@ -363,7 +363,7 @@ class SF_OT_effect_duplicate(bpy.types.Operator):
         return {'FINISHED'}
 
 class SF_MT_effect_layers(bpy.types.Menu):
-    bl_label='Add Layer';bl_idname='SF_MT_effect_layers'
+    bl_label='Add Layer';bl_idname='SF_MT_effect_layers';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         self.layout.operator('studio_fields.effect_add',text='Transform',icon='ORIENTATION_LOCAL').layer_type='TRANSFORM'
         self.layout.operator('studio_fields.effect_add',text='Layout Morph',icon='MOD_ARRAY').layer_type='MORPH'
@@ -679,9 +679,13 @@ class SF_UL_fields(bpy.types.UIList):
         if item.kind!='FIELD':
             row=layout.row();row.active=item.enabled
             row.label(text=MOD_LABELS.get(item.kind,item.kind)+' · adjustment',icon=MOD_ICONS.get(item.kind,'MODIFIER'))
-        elif item.field and item.alive:layout.label(text=item.field.name,icon_value=globals()['icon'](item.field.sf.shape))
+            return
+        # Dim Fields that another Field's solo switches off (the stack's stored flag, no scan per row).
+        body=layout.row();body.active=item.solo or not (item.enabled and data.solo_any)
+        if item.field and item.alive:body.label(text=item.field.name,icon_value=globals()['icon'](item.field.sf.shape))
         else:
-            layout.alert=item.enabled;layout.label(text='Missing Field · effect muted',icon='ERROR')
+            body.alert=item.enabled;body.label(text='Missing Field · effect muted',icon='ERROR')
+        layout.prop(item,'solo',text='',icon='SOLO_ON' if item.solo else 'SOLO_OFF',emboss=False)
 
 
 def draw_axes(layout,item,prop,label):
@@ -911,6 +915,7 @@ def draw_fields(layout,context):
     col.operator('studio_fields.layer_remove',text='',icon='REMOVE')
     col.operator('studio_fields.layer_move',text='',icon='TRIA_UP').direction=-1
     col.operator('studio_fields.layer_move',text='',icon='TRIA_DOWN').direction=1
+    draw_solo_note(layout,item)
     link=item.fields[min(max(0,item.active_field),len(item.fields)-1)]
     box=section(layout,'field_settings','Field Settings',True)
     if box:
@@ -922,6 +927,28 @@ def draw_fields(layout,context):
             if (link.range_low,link.range_high,link.out_min,link.out_max)==(0.0,1.0,0.0,1.0):note(box,'In: the part of the Field used. Out: what 0 and 1 become. Out Min 0.6 = clones outside the Field keep 60%.')
         else:draw_modifier(box,link)
         if any(l.kind=='FIELD' and l.enabled and not l.alive for l in item.fields):box.label(text='Unlinked Field Slot — Assign and Apply',icon='ERROR')
+
+
+def draw_solo_note(layout,item):
+    """Solo silences the other Fields: say so plainly, so it isn't left on by mistake."""
+    if not any(l.solo for l in item.fields):return
+    row=layout.row(align=True);row.alert=True
+    row.label(text='Solo is on: other Fields here are off',icon='SOLO_ON')
+    row.operator('studio_fields.clear_solo',text='Clear Solo',icon='X')
+
+
+class SF_OT_clear_solo(bpy.types.Operator):
+    bl_idname='studio_fields.clear_solo';bl_label='Clear Solo'
+    bl_description='Turn off every Field solo in the scene, so all Fields count again'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,context):
+        n=0
+        for obj in engine.any_solo(context.scene):
+            for e in obj.sf.effects:
+                for l in e.fields:
+                    if l.solo:l.solo=False;n+=1
+        self.report({'INFO'},f'Cleared {n} solo' if n==1 else f'Cleared {n} solos')
+        return {'FINISHED'}
 
 
 def draw_modifier(box,link):
@@ -958,7 +985,7 @@ class SF_OT_modifier_add(bpy.types.Operator):
 
 
 class SF_MT_stack_modifiers(bpy.types.Menu):
-    bl_label='Adjustments';bl_idname='SF_MT_stack_modifiers'
+    bl_label='Adjustments';bl_idname='SF_MT_stack_modifiers';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         for k,n,d,_i in engine.LINK_KINDS:
             if k!='FIELD':self.layout.operator('studio_fields.modifier_add',text=n,icon=MOD_ICONS.get(k,'MODIFIER')).kind=k
@@ -1161,6 +1188,7 @@ def draw_display(layout,context,obj):
         if s.kind in DEFORMERS:box.prop(s,'show_handles')
         if s.kind=='CLONER':box.prop(s,'preview',text='Colour by Influence')
         if s.kind in {'FIELD','CLONER','DYNACURVE'}:box.operator('studio_fields.duplicate',text='Duplicate',icon='DUPLICATE')
+    if s.kind=='FIELD':from . import field_preview;field_preview.draw_panel(layout,obj)
     box=section(layout,'object_transform','Transform',True)
     if box:
         for key,label in [('location','Position'),('rotation_euler','Rotation'),('scale','Scale')]:draw_axes(box,obj,key,label)
@@ -1258,6 +1286,7 @@ def draw_field_shape(layout,context,obj):
                 note(box,f'Zero at the +X face ({sx:.2f} from the centre). Full {length:.2f} back toward −X.')
             else:box.prop(s,'softness',slider=True)
             box.prop(s,'falloff')
+            from . import field_preview;field_preview.draw_strip(box,obj)
         row=box.row(align=True);row.prop(s,'strength',slider=True);row.prop(s,'invert',toggle=True,icon='ARROW_LEFTRIGHT',text='')
     box=section(layout,'field_remap','Remap',True)
     if box and s.group and s.group.nodes.get('SF_REMAP'):box.template_curve_mapping(s.group.nodes['SF_REMAP'],'mapping')
@@ -1444,7 +1473,7 @@ class SF_OT_use_deformer(bpy.types.Operator):
 class SF_MT_modifier_add(bpy.types.Menu):
     """Studio Fields deformers as ordinary steps of the modifier stack: they go to the bottom,
     after whatever is already there (Subdivision, Bevel...), and the mesh stays selected."""
-    bl_label='Studio Fields';bl_idname='SF_MT_modifier_add'
+    bl_label='Studio Fields';bl_idname='SF_MT_modifier_add';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         L=self.layout
         for kind,label in [('BEND','Bend'),('TWIST','Twist'),('BULGE','Bulge'),('TAPER','Taper'),('SHEAR','Shear')]:
@@ -1464,17 +1493,17 @@ def add_modifier_menu(self,context):
     self.layout.menu('SF_MT_modifier_add',**iv('FIELDS'))
 
 class SF_MT_fields(bpy.types.Menu):
-    bl_label='Fields';bl_idname='SF_MT_fields'
+    bl_label='Fields';bl_idname='SF_MT_fields';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         for shape,label,_ in SHAPES:self.layout.operator('studio_fields.add_field',text=label,icon_value=icon(shape)).shape=shape
 
 class SF_MT_cloners(bpy.types.Menu):
-    bl_label='Cloner';bl_idname='SF_MT_cloners'
+    bl_label='Cloner';bl_idname='SF_MT_cloners';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         for mode,label in [('LINEAR','Linear'),('RADIAL','Radial'),('GRID','Grid'),('HONEYCOMB','Honeycomb'),('CURVE','Curve'),('FRACTURE','Fracture')]:self.layout.operator('studio_fields.add_grid',text=label,icon_value=icon('RADIAL' if mode=='RADIAL' else 'GRID')).layout=mode
 
 class SF_MT_deformers(bpy.types.Menu):
-    bl_label='Deformers';bl_idname='SF_MT_deformers'
+    bl_label='Deformers';bl_idname='SF_MT_deformers';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         for kind,label in [('BEND','Bend'),('TWIST','Twist'),('BULGE','Bulge'),('TAPER','Taper'),('SHEAR','Shear')]:self.layout.operator('studio_fields.add_bend',text=label,icon_value=icon(kind)).kind=kind
         self.layout.operator('studio_fields.add_conform',text='Conform to Shape',icon_value=icon('CONFORM'))
@@ -1555,6 +1584,7 @@ CLASSES=(SF_OT_add_effector,SF_OT_link_effector,SF_OT_unlink_effector,SF_OT_effe
  SF_OT_layer_add,SF_OT_layer_remove,SF_OT_modifier_add,SF_MT_stack_modifiers,SF_OT_layer_move,SF_OT_rebuild,SF_OT_duplicate,
  SF_OT_apply_changes,SF_OT_select_owner,SF_UL_effects,SF_UL_fields,SF_PT_sidebar,
  SF_PT_modifier_properties,SF_OT_show_panel,SF_OT_use_deformer,SF_MT_modifier_add,SF_MT_fields,SF_MT_cloners,SF_MT_deformers,SF_MT_add)
+CLASSES+=(SF_OT_clear_solo,)
 
 
 def _strip(menu,name):

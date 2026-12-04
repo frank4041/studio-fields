@@ -131,6 +131,10 @@ class SF_StackItem(bpy.types.PropertyGroup):
     tags: StringProperty()
     gowner: bpy.props.PointerProperty(type=bpy.types.Object)
     link: IntProperty(default=-1)
+    greyed: bpy.props.BoolProperty(default=False)  # a row above it is hidden or off; its own eye is `enabled`
+    solo: bpy.props.BoolProperty(default=False)
+    dim: bpy.props.BoolProperty(default=False)  # a Field in a stack where another Field is soloed
+    baked: bpy.props.BoolProperty(default=False)
 
 
 TYPE_ICON={'MESH':'MESH_DATA','CURVE':'CURVE_DATA','SURFACE':'SURFACE_DATA','FONT':'FONT_DATA','CAMERA':'CAMERA_DATA','LIGHT':'LIGHT','EMPTY':'EMPTY_DATA','GPENCIL':'OUTLINER_DATA_GREASEPENCIL','GREASEPENCIL':'OUTLINER_DATA_GREASEPENCIL','ARMATURE':'ARMATURE_DATA','LATTICE':'LATTICE_DATA','VOLUME':'VOLUME_DATA','POINTCLOUD':'POINTCLOUD_DATA','CURVES':'CURVES_DATA','META':'META_DATA','SPEAKER':'SPEAKER','LIGHT_PROBE':'LIGHTPROBE_SPHERE'}
@@ -144,11 +148,22 @@ def rows(context):
     """Tree rows, like an object manager: object > its own steps > cloners made from it >
     their steps > the Fields driving each step. Every level with children can be collapsed."""
     from .panel import KIND_ICON
+    from . import identity
     shut=collapsed_set(context.window_manager)
-    nodes={};order=[];kids={}
+    nodes={};order=[];kids={};up={};gp={}  # gp: rows shown under a source, greyed by their real home
+    ids={};taken={}
+    def sid(idb,tag):
+        """Node key from the saved id, so renaming keeps a row open or closed."""
+        k=ids.get(idb.session_uid)
+        if k is None:
+            u=identity.persistent(idb)
+            # linked data, or a Shift+D copy that has no id of its own yet: use the name
+            if not u or taken.setdefault(tag+u,idb.session_uid)!=idb.session_uid:u='~'+idb.name_full
+            k=ids[idb.session_uid]=tag+u
+        return k
     def add(node,parent,row,is_group=0):
         if node in nodes:return
-        nodes[node]=row;order.append(node);kids.setdefault(parent,[]).append((is_group,node))
+        nodes[node]=row;order.append(node);up[node]=parent;kids.setdefault(parent,[]).append((is_group,node))
     scene_objs=context.scene.objects
     root=context.scene.collection
     parent_of={}
@@ -163,7 +178,7 @@ def rows(context):
     def col_node(c):
         """Row for a Blender collection (and its parents), like the Outliner. '' = scene root."""
         if c is None or c==root:return ''
-        node='col:'+c.name
+        node=sid(c,'c:')
         if node not in nodes:
             parent=col_node(parent_of.get(c))
             lc=layer_collection(context.view_layer,c)
@@ -179,11 +194,14 @@ def rows(context):
         src=obj.sf.source if obj.sf.kind=='CLONER' else None
         parent=col_node(home(obj))
         if src is not None and src.name in scene_objs:
-            sp=col_node(home(src));parent='obj:'+src.name
+            # Shown under its source for reading only: a hidden source (or the hidden Sources
+            # collection) must not grey a live cloner. Its real parent or collection does.
+            gp[sid(obj,'o:')]=sid(obj.parent,'o:') if obj.parent is not None and obj.parent.name in names else parent
+            sp=col_node(home(src));parent=sid(src,'o:')
             add(parent,sp,dict(owner=src,ctrl=src,kind='GROUP',key='',label=src.name,icon=TYPE_ICON.get(src.type,'OBJECT_DATA'),enabled=not src.hide_get(),gowner=src),2)
         elif obj.parent is not None and obj.parent.name in names:
-            parent='obj:'+obj.parent.name  # children sit under their parent, like an object manager
-        ok='obj:'+obj.name
+            parent=sid(obj.parent,'o:')  # children sit under their parent, like an object manager
+        ok=sid(obj,'o:')
         add(ok,parent,dict(owner=obj,ctrl=obj,kind='GROUP',key='',label=obj.name,icon=KIND_ICON.get(obj.sf.kind) or TYPE_ICON.get(obj.type,'OBJECT_DATA'),enabled=not obj.hide_get(),gowner=obj),2)
         tags=[]
         for kind,key,label,icon,ctrl,links,enabled in st:
@@ -193,21 +211,30 @@ def rows(context):
                 tags.append([key,icon,bool(enabled),ctrl.name,inh,label]);continue
             sk=ok+'/'+kind+':'+key
             add(sk,ok,dict(owner=obj,ctrl=ctrl,kind=kind,key=key,label=label,icon=icon,enabled=enabled,gowner=obj,
-                           error=bool(getattr(ctrl.sf,'sf_error',''))))
+                           error=bool(getattr(ctrl.sf,'sf_error','')),baked=bake_state(obj,kind,key)))
+            solos=soloed(obj,ctrl,kind,key) if links else set()
             for f,en,j in links:
                 add(sk+'/f:'+str(j),sk,dict(owner=f,ctrl=ctrl,kind='FIELD',key=key,pkind=kind,link=j,label=f.name,
-                    icon='FORCE' if f.sf.force_type!='NONE' else (f.sf.shape or 'FIELDS'),enabled=en,gowner=obj))
+                    icon='FORCE' if f.sf.force_type!='NONE' else (f.sf.shape or 'FIELDS'),enabled=en,gowner=obj,
+                    solo=j in solos,dim=bool(solos) and j not in solos))
         if tags:nodes[ok]['tags']=json.dumps(tags)
     out=[]
-    def walk(parent,depth,hidden):
+    def chain_off(n):
+        seen=set()
+        while n and n in nodes and n not in seen:
+            seen.add(n)
+            if not nodes[n].get('enabled',True):return True
+            n=gp.get(n,up.get(n))
+        return False
+    def walk(parent,depth,hidden,off=False):
         # an object's own steps come before the cloners made from it
         # steps first, then child collections, then objects (Outliner order)
         for is_group,node in sorted(kids.get(parent,[]),key=lambda t:int(t[0])):
-            row=nodes[node]
+            row=nodes[node];g=chain_off(gp[node]) if node in gp else off
             if not hidden:
-                r=dict(row);r.update(depth=depth,node=node,children=bool(kids.get(node)),collapsed=node in shut)
+                r=dict(row);r.update(depth=depth,node=node,children=bool(kids.get(node)),collapsed=node in shut,greyed=g)
                 out.append(r)
-            walk(node,depth+1,hidden or node in shut)
+            walk(node,depth+1,hidden or node in shut,g or not row.get('enabled',True))
     walk('',0,False)
     return out
 
@@ -237,6 +264,8 @@ def sync():
     wm=bpy.context.window_manager
     if wm is None or not hasattr(wm,'sf_stack'):return
     ctx=_Ctx()
+    try:upgrade_collapsed(wm)
+    except Exception as exc:print('Studio Fields stack:',exc)
     # Re-scan the scene only when something could have changed it: a depsgraph update,
     # a different active object / modifier / layer, a collapse, the scope, or a forced refresh.
     from . import updates
@@ -254,14 +283,14 @@ def sync():
     LAST_SCAN[0]=now
     LAST_SYNC[0]=stamp
     data=rows(ctx)
-    sig=repr([(r['owner'].name if r.get('owner') else '',r['ctrl'].name if r.get('ctrl') else '',r['kind'],r['key'],r['label'],r['icon'],r['depth'],r['enabled'],r.get('error'),r['node'],r['children'],r['collapsed'],r.get('link',-1),r.get('tags','')) for r in data])
+    sig=repr([(r['owner'].name if r.get('owner') else '',r['ctrl'].name if r.get('ctrl') else '',r['kind'],r['key'],r['label'],r['icon'],r['depth'],r['enabled'],r.get('error'),r['node'],r['children'],r['collapsed'],r.get('link',-1),r.get('tags',''),r.get('greyed'),r.get('solo'),r.get('dim'),r.get('baked')) for r in data])
     SYNCING=True
     try:
         if wm.get('_sf_stack_sig')!=sig:
             wm.sf_stack.clear()
             for r in data:
                 it=wm.sf_stack.add()
-                for k in ('owner','ctrl','kind','key','label','icon','depth','enabled','node','children','collapsed','pkind','gowner','link','tags'):
+                for k in ('owner','ctrl','kind','key','label','icon','depth','enabled','node','children','collapsed','pkind','gowner','link','tags','greyed','solo','dim','baked'):
                     if k in r and r[k] is not None:setattr(it,k,r[k])
                 it.error=bool(r.get('error'));it.movable=r['kind'] not in {'GROUP','COLLECTION'}
             wm['_sf_stack_sig']=sig
@@ -349,8 +378,13 @@ class SF_UL_stack(bpy.types.UIList):
         if item.children:
             row.operator('studio_fields.stack_collapse',text='',icon='DISCLOSURE_TRI_RIGHT' if item.collapsed else 'DISCLOSURE_TRI_DOWN',emboss=False).node=item.node
         else:row.label(text='',icon='BLANK1')
-        body=row.row(align=True);body.active=item.enabled
-        body.label(text=item.label,**_iv(item.icon))
+        body=row.row(align=True);body.active=item.enabled and not item.greyed and not item.dim
+        named=name_target(item)
+        # An emboss-less name: click still picks the row, double-click or Ctrl+click renames.
+        if named is not None:body.prop(named,'name',text='',emboss=False,**_iv(item.icon))
+        else:body.label(text=item.label,**_iv(item.icon))
+        if item.solo:row.label(text='',icon='SOLO_ON')
+        if item.baked:row.operator('studio_fields.stack_baked',text='',icon='FILE_CACHE',emboss=False).index=index
         if item.error:row.label(text='',icon='ERROR')
         if item.tags and item.owner is not None:
             # Tags, like Cinema 4D: click turns that deformer on/off here, Ctrl+click edits it.
@@ -367,12 +401,38 @@ class SF_OT_stack_collapse(bpy.types.Operator):
     bl_description='Show or hide everything under this row'
     node:StringProperty()
     def execute(self,context):
-        wm=context.window_manager;shut=collapsed_set(wm)
-        shut.symmetric_difference_update({self.node})
-        wm['_sf_collapsed']='|'.join(sorted(shut));wm['_sf_stack_sig']=''
+        wm=context.window_manager;toggle_collapsed(wm,self.node)
         sync()
-        for a in context.screen.areas:a.tag_redraw()
+        for a in context.screen.areas if context.screen else []:a.tag_redraw()
         return {'FINISHED'}
+
+
+def toggle_collapsed(wm,node):
+    shut=collapsed_set(wm);shut.symmetric_difference_update({node})
+    wm['_sf_collapsed']='|'.join(sorted(shut));wm['_sf_stack_sig']=''
+
+
+def upgrade_collapsed(wm):
+    """Older files keyed collapsed rows by name ('obj:Cube/...'); switch them to saved ids,
+    once. Rows whose object or collection is gone are dropped. Runs in sync(), never in draw."""
+    old=collapsed_set(wm)
+    if not any(k.startswith(('obj:','col:')) for k in old):return False
+    from . import identity
+    new=set()
+    for k in old:
+        if not k.startswith(('obj:','col:')):new.add(k);continue
+        tag,pool='o:',bpy.data.objects
+        if k.startswith('col:'):tag,pool='c:',bpy.data.collections
+        rest=k[4:]
+        # names may contain '/', so try the longest name first
+        for cut in sorted([i for i,ch in enumerate(rest) if ch=='/']+[len(rest)],reverse=True):
+            idb=pool.get(rest[:cut])
+            if idb is not None:
+                u=identity.persistent(idb)
+                if u:new.add(tag+u+rest[cut:])
+                break
+    wm['_sf_collapsed']='|'.join(sorted(new));wm['_sf_stack_sig']=''
+    return True
 
 
 def current(context):
@@ -481,16 +541,138 @@ class SF_OT_stack_remove(bpy.types.Operator):
 
 
 class SF_OT_stack_duplicate(bpy.types.Operator):
-    bl_idname='studio_fields.stack_duplicate';bl_label='Duplicate Layer'
-    bl_description='Duplicate the selected cloner layer'
+    bl_idname='studio_fields.stack_duplicate';bl_label='Duplicate'
+    bl_description='Duplicate the selected row. Particle modifiers and Fields get their own copy right below the original; a cloner layer is copied to the bottom; objects and effectors are copied in place'
     bl_options={'UNDO'}
     @classmethod
     def poll(cls,context):
-        it=current(context);return it is not None and it.kind=='LAYER'
+        why=duplicate_problem(context,current(context))
+        if why:cls.poll_message_set(why)
+        return why is None
     def execute(self,context):
-        it=current(context);obj=it.owner;obj.sf.active_effect=int(it.key)
-        with context.temp_override(object=obj,active_object=obj,selected_objects=[obj]):bpy.ops.studio_fields.effect_duplicate()
+        try:duplicate_row(context,current(context))
+        except (RuntimeError,ValueError,ReferenceError) as exc:self.report({'WARNING'},'Could not duplicate: '+str(exc));return {'CANCELLED'}
+        context.window_manager['_sf_stack_sig']='';sync()
         return {'FINISHED'}
+
+
+DUP_KINDS={'FIELD','CLONER','DYNACURVE'}  # studio_fields.duplicate gives these their own managed nodes
+
+
+def duplicate_problem(context,it):
+    """Why this Stack row can't be duplicated (shown on the greyed-out button), or None."""
+    if it is None:return 'Select a row in the Stack first'
+    k=it.kind
+    if k=='COLLECTION':return 'Collections can\'t be duplicated here. Duplicate the objects in it instead'
+    if k=='SIM':return 'A simulation can\'t be duplicated: an object has one of each kind'
+    if k=='MOD':return 'Deformers can\'t be duplicated here. Use the deformer on another object instead'
+    if k=='EMIT':return 'This is the emitter itself. Duplicate the emitter object (the row above) instead'
+    if k=='LAYER':return None if it.owner is not None else 'This layer is missing'
+    if k=='PMOD':return None if it.ctrl is not None and it.ctrl.sf.kind=='PMODIFIER' else 'This modifier is missing'
+    if k=='FIELD':
+        try:ok=it.owner is not None and _effect_for(it.gowner,it.ctrl,it.pkind,it.key)[0] is not None
+        except (IndexError,ValueError,AttributeError):ok=False
+        return None if ok else 'This Field link is missing'
+    if k in {'GROUP','EFF'}:
+        o=it.gowner
+        if o is None:return 'This object is missing'
+        if o.sf.kind in DUP_KINDS or o.sf.kind=='PMODIFIER':return None
+        if o.name not in context.view_layer.objects or not o.visible_get():return 'Show it first: hidden objects can\'t be duplicated'
+        return None
+    return 'This row can\'t be duplicated'
+
+
+def duplicate_row(context,it):
+    """Duplicate what a Stack row stands for. Returns the new object (a layer: its index)."""
+    k=it.kind
+    if k=='LAYER':
+        obj=it.owner;obj.sf.active_effect=int(it.key)
+        with context.temp_override(object=obj,active_object=obj,selected_objects=[obj]):bpy.ops.studio_fields.effect_duplicate()
+        return obj.sf.active_effect
+    if k=='PMOD':return duplicate_pmod(context,it.gowner,int(it.key))
+    if k=='FIELD':return duplicate_field(context,it.gowner,it.ctrl,it.pkind,it.key,it.link)
+    return duplicate_object(context,it.gowner)
+
+
+def duplicate_object(context,o):
+    """An independent copy of an object: Studio Fields' own duplicate where it has one,
+    else Blender's. Selected and active afterwards, like Shift+D."""
+    from . import identity
+    from .engine import activate
+    if o.sf.kind=='PMODIFIER':new=copy_pmod(o);activate(context,new)
+    else:
+        if o.sf.kind in DUP_KINDS:
+            col=next(iter(o.users_collection),None) or context.scene.collection
+            with context.temp_override(object=o,active_object=o,selected_objects=[o],collection=col):bpy.ops.studio_fields.duplicate()
+        else:
+            activate(context,o);bpy.ops.object.duplicate()
+        new=context.view_layer.objects.active
+        if new is None or new==o:raise RuntimeError('no copy was made')
+    identity.repair([o,new])  # the copy gets its own saved id
+    _drop_memory(new)
+    return new
+
+
+def _drop_memory(copy):
+    """Cascade memory and bake marks describe the original: a copy starts without them."""
+    from .identity import STALE
+    for k in STALE:
+        if k in copy:del copy[k]
+
+
+def copy_pmod(m):
+    """Independent copy of a particle modifier object: its own p_uid, and its own copies of the
+    colour ramp and scale curve groups, so editing one never changes the other."""
+    from . import particles, identity
+    m2=m.copy()
+    if m.data is not None:m2.data=m.data.copy()
+    ad=m2.animation_data
+    if ad is not None and ad.action is not None:
+        try:ad.action=ad.action.copy()
+        except Exception:pass
+    for c in m.users_collection:c.objects.link(m2)
+    identity.repair([m,m2]);_drop_memory(m2)
+    if m2.sf.effects:
+        e,e2=m.sf.effects[0],m2.sf.effects[0]
+        e2.p_uid='';particles._uid(e2);e2.name=m2.name
+        for get in (particles.ramp_group,particles.curve_group):
+            ng=get(e,False)
+            if ng is not None and e.p_uid:
+                ng2=ng.copy();ng2.name=ng.name.replace(e.p_uid,e2.p_uid);ng2.use_fake_user=True
+        for l in e2.fields:
+            if l.curve:l.curve=l.curve.copy()
+    return m2
+
+
+def duplicate_pmod(context,em,index):
+    """Copy the particle modifier in slot `index` of emitter `em` and put the copy right below
+    it in this emitter's stack. Other emitters and the original are left alone."""
+    from . import particles
+    from .engine import activate
+    l=em.sf.effects[index];m=l.p_modifier;on=l.enabled
+    if m is None:raise ValueError('this modifier is missing')
+    m2=copy_pmod(m)
+    i=particles.link_modifier(em,m2,index+1)
+    em.sf.effects[i].enabled=on
+    particles.build(em,force=True);activate(context,m2)
+    return m2
+
+
+def duplicate_field(context,owner,ctrl,pkind,key,link):
+    """Copy a Field (with its own managed nodes) and link the copy right below the original
+    in the same stack, with the same blend settings."""
+    from . import layers
+    eff,o=_effect_for(owner,ctrl,pkind,key)
+    if eff is None or not 0<=link<len(eff.fields) or eff.fields[link].field is None:raise ValueError('this Field link is missing')
+    new=duplicate_object(context,eff.fields[link].field)
+    n=len(eff.fields);slot=eff.fields.add();_copy_link(eff.fields[link],slot);slot.field=new
+    slot.solo=False  # one soloed Field, not two
+    try:
+        if link+1!=n:layers.remap_fields(eff,layers.move_mapping(n+1,n,link+1));eff.fields.move(n,link+1)
+        eff.active_field=link+1
+    except ValueError as exc:print('Studio Fields:',exc)  # animation in the way: the copy stays at the bottom
+    _rebuild(o)
+    return new
 
 
 def sf_steps(obj,kind):
@@ -970,6 +1152,28 @@ class SF_OT_stack_toggle(bpy.types.Operator):
     bl_description='Turn this off or on without deleting it'
     bl_options={'UNDO'}
     index:IntProperty()
+    @classmethod
+    def description(cls,context,props):
+        wm=context.window_manager
+        it=wm.sf_stack[props.index] if 0<=props.index<len(wm.sf_stack) else None
+        tip=['Click: turn this off or on without deleting it']
+        if it is not None and it.children:
+            tip.append('Alt+click: turn off everything under it. Alt+click again turns back on only what it turned off')
+        if it is not None and it.kind=='FIELD':
+            tip.append('Ctrl+click: solo this Field. Only soloed Fields in its stack count'+(' (soloed now)' if it.solo else ''))
+        return '\n'.join(tip)
+    def invoke(self,context,event):
+        wm=context.window_manager
+        if not 0<=self.index<len(wm.sf_stack):return {'CANCELLED'}
+        it=wm.sf_stack[self.index]
+        if event.alt and it.children:
+            if cascade_row(context,it) is None:return {'CANCELLED'}
+        elif (event.ctrl or event.oskey) and it.kind=='FIELD':
+            if toggle_solo(it.gowner,it.ctrl,it.pkind,it.key,it.link) is None:return {'CANCELLED'}
+        else:return self.execute(context)
+        wm['_sf_stack_sig']=''
+        for a in context.screen.areas if context.screen else []:a.tag_redraw()
+        return {'FINISHED'}
     def execute(self,context):
         wm=context.window_manager
         if not 0<=self.index<len(wm.sf_stack):return {'CANCELLED'}
@@ -1005,6 +1209,248 @@ class SF_OT_stack_toggle(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# ---------------------------------------------------------------- cascade on / off, solo, rename, bake state
+CASCADE='_sf_cascade'  # hidden ID property on the row's object or collection: {root: [[object id, step key], ...]}
+
+
+def _uid_of(e):
+    """Saved id of a layer slot: slots move and get renamed, so neither index nor name will do."""
+    v=e.get('_sf_uid')
+    if not v:
+        import uuid;v=e['_sf_uid']=uuid.uuid4().hex[:12]
+    return v
+
+
+def switches(o):
+    """Every step of `o` that can be turned on or off: {stable key: (kind, data, property, inverted)}.
+    Keys come from saved ids, never list positions or names, so reordering and renaming keep them.
+    Fields under an effector layer or a particle modifier are skipped: those are shared objects,
+    and turning their step off already removes them here."""
+    from . import identity
+    from .simulations import _sim_layer
+    s=o.sf;out={};seen=set()
+    def fields(prefix,eff):
+        if eff is None:return
+        for l in eff.fields:
+            u=identity.persistent(l.field) if l.kind=='FIELD' and l.field else None
+            if u:out[prefix+'/f:'+u]=('FIELD',l,'enabled',False)
+    for kind,key,label,icon,ctrl,links,en in steps_for(o):
+        if kind=='LAYER':
+            e=s.effects[int(key)];u=_uid_of(e)
+            if u in seen:del e['_sf_uid'];u=_uid_of(e)  # a copied slot shares the id: give it its own
+            seen.add(u);out['layer:'+u]=('LAYER',e,'enabled',False)
+            if e.layer_type!='EFFECTOR':fields('layer:'+u,e)
+        elif kind=='SIM':
+            out['sim:'+key]=('SIM',s,'dyn_enabled',False) if key=='DYNAMICS' else ('SIM',s,'sim_mute',True)
+            i=_sim_layer(o,key);fields('sim:'+key,s.effects[i] if i is not None else None)
+        elif kind=='MOD':
+            m=o.modifiers.get(key);u=identity.persistent(ctrl)
+            if m is not None and u:out['mod:'+u]=('MOD',m,'show_viewport',False)
+        elif kind=='EFF' and s.effects:
+            out['eff']=('EFF',s.effects[0],'enabled',False);fields('eff',s.effects[0])
+        elif kind=='EMIT':
+            m=o.modifiers.get(key)
+            if m is not None:out['emit']=('EMIT',m,'show_viewport',False)
+            fields('emit',s.effects[0] if s.effects else None)
+        elif kind=='PMOD':
+            u=identity.persistent(ctrl)
+            if u:out['pmod:'+u]=('PMOD',s.effects[int(key)],'enabled',False)
+    return out
+
+
+def _is_on(sw):
+    kind,data,prop,inv=sw;return bool(getattr(data,prop))!=inv
+
+
+def _turn(o,sw,on,touched):
+    """Same effect as clicking that step's eye, but setting a state instead of flipping it."""
+    kind,data,prop,inv=sw
+    setattr(data,prop,on!=inv)
+    if prop=='show_viewport':data.show_render=on
+    if kind=='SIM' and prop=='dyn_enabled':
+        from . import simulations;simulations.add_tab(o,'DYNAMICS')
+    elif kind=='SIM':
+        for m in o.modifiers:
+            if m.type=='CLOTH':m.show_viewport=m.show_render=on
+        touched.add(o)
+    elif kind=='FIELD':touched.add(o)
+
+
+def step_key(o,kind,key):
+    """Stable key of one step row (see switches), or None."""
+    from . import identity
+    s=o.sf
+    try:
+        if kind=='LAYER':return 'layer:'+_uid_of(s.effects[int(key)])
+        if kind=='SIM':return 'sim:'+key
+        if kind=='EMIT':return 'emit'
+        if kind=='EFF':return 'eff'
+        if kind=='PMOD':
+            u=identity.persistent(s.effects[int(key)].p_modifier);return 'pmod:'+u if u else None
+    except (IndexError,ValueError,AttributeError):pass
+    return None
+
+
+def objects_under(context,root):
+    """Objects listed under an object or collection row: itself (or everything in the collection),
+    child objects and the cloners made from them, all the way down, like the Stack tree."""
+    scene=context.scene.objects;made={}
+    for c in scene:
+        if c.sf.kind=='CLONER' and c.sf.source is not None:made.setdefault(c.sf.source.session_uid,[]).append(c)
+    todo=list(root.all_objects) if isinstance(root,bpy.types.Collection) else [root]
+    out=[];seen=set()
+    while todo:
+        o=todo.pop()
+        if o.session_uid in seen or o.name not in scene:continue
+        seen.add(o.session_uid);out.append(o)
+        todo+=list(o.children)+made.get(o.session_uid,[])
+    return out
+
+
+def cascade(context,kind,owner,key=''):
+    """Turn off every step under a row, remembering which were already off; the next call turns
+    back on only the steps it turned off (ones deleted since are ignored). Returns 'OFF' or 'ON'.
+    kind 'COLLECTION' (owner = collection), 'GROUP' (owner = object), or a step kind of `owner`
+    such as 'EMIT' or 'LAYER' (that step and its Fields). The memory is kept on `owner`."""
+    from . import identity
+    if kind in {'COLLECTION','GROUP'}:objs,root=objects_under(context,owner),'all'
+    else:
+        objs,root=[owner],step_key(owner,kind,key)
+        if root is None:return None
+    try:memory=json.loads(owner.get(CASCADE) or '{}')
+    except (TypeError,ValueError):memory={}
+    touched=set()
+    if root in memory:
+        byid={identity.persistent(o,create=False):o for o in context.scene.objects};cache={}
+        for ok,sk in memory.pop(root):
+            o=byid.get(ok)
+            if o is None:continue
+            if ok not in cache:cache[ok]=switches(o)
+            sw=cache[ok].get(sk)
+            if sw is not None and not _is_on(sw):_turn(o,sw,True,touched)
+        state='ON'
+    else:
+        done=[]
+        for o in objs:
+            ok=identity.persistent(o)
+            if not ok:continue
+            for sk,sw in switches(o).items():
+                if root!='all' and sk!=root and not sk.startswith(root+'/'):continue
+                if _is_on(sw):_turn(o,sw,False,touched);done.append([ok,sk])
+        memory[root]=done;state='OFF'
+    if memory:owner[CASCADE]=json.dumps(memory)
+    elif CASCADE in owner:del owner[CASCADE]
+    for o in touched:_rebuild(o)
+    return state
+
+
+def cascade_row(context,it):
+    """Alt+click on the eye of a Stack row that has rows under it."""
+    if it.kind=='COLLECTION':
+        col=bpy.data.collections.get(it.key);return cascade(context,'COLLECTION',col) if col else None
+    if it.gowner is None:return None
+    if it.kind=='GROUP':return cascade(context,'GROUP',it.gowner)
+    return cascade(context,it.kind,it.gowner,it.key)
+
+
+def soloed(obj,ctrl,kind,key):
+    """Link indices soloed in the Field stack behind a step."""
+    try:eff=_effect_for(obj,ctrl,kind,key)[0]
+    except (IndexError,ValueError,AttributeError):return set()
+    return {j for j,l in enumerate(eff.fields) if l.solo and l.enabled and l.kind=='FIELD'} if eff is not None else set()  # as engine.solo_sync
+
+
+def toggle_solo(owner,ctrl,pkind,key,link):
+    """Ctrl+click on a Field row's eye: solo that Field in its stack, or un-solo it. Returns the new state."""
+    eff,o=_effect_for(owner,ctrl,pkind,key)
+    if eff is None or not 0<=link<len(eff.fields):return None
+    l=eff.fields[link];l.solo=not l.solo;_rebuild(o)
+    return l.solo
+
+
+def name_target(item):
+    """What a row stands for when it shows that thing's name (object, collection, particle
+    modifier, Field, cloner layer), so the row can rename it. None for other rows."""
+    k=item.kind
+    if k=='COLLECTION':return bpy.data.collections.get(item.key)
+    if k in {'GROUP','FIELD'}:return item.owner
+    if k=='PMOD':return item.ctrl if item.ctrl is not None and item.ctrl.name==item.label else None
+    if k=='LAYER' and item.owner is not None:
+        try:e=item.owner.sf.effects[int(item.key)]
+        except (IndexError,ValueError):return None
+        if e.layer_type=='EFFECTOR':return item.ctrl if item.ctrl is not None and item.ctrl.name==item.label else None
+        return e if e.name==item.label else None
+    return None
+
+
+def note_bake(context,obj,baked):
+    """Called by the Bake / Free buttons. Blender has no flag for a packed node bake, so remember
+    which simulations were baked, by bake id (a rebuilt node tree gets new ones). Disk bakes are read from disk."""
+    ids=[b.bake_id for m in obj.modifiers if m.type=='NODES' for b in m.bakes]
+    if baked and ids:obj['_sf_baked']=ids
+    elif '_sf_baked' in obj:del obj['_sf_baked']
+    BAKES.clear()
+    context.window_manager['_sf_stack_sig']=''
+
+
+BAKES={}  # (meta folder, bake id) -> baked on disk; cleared by note_bake (Bake / Free) and every ~2 s
+_BAKES_AT=[0.0]
+
+
+def _on_disk(meta,bake_id):
+    import os,time
+    now=time.monotonic()
+    if now-_BAKES_AT[0]>2.0:BAKES.clear();_BAKES_AT[0]=now
+    k=(meta,bake_id);hit=BAKES.get(k)
+    if hit is None:
+        hit=False
+        try:
+            with os.scandir(meta) as it:hit=any(e.name.endswith('.json') for e in it)  # stops at the first
+        except OSError:pass
+        BAKES[k]=hit
+    return hit
+
+
+def is_baked(obj,cloth=False):
+    """True when this object's simulation plays from a bake: Cloth from its point cache, node
+    simulations from bake files on disk or a packed bake made with our Bake button."""
+    if cloth:
+        m=next((m for m in obj.modifiers if m.type=='CLOTH'),None)
+        return bool(m and m.point_cache.is_baked)
+    import os
+    marks=set(obj.get('_sf_baked') or ())
+    for m in obj.modifiers:
+        if m.type!='NODES':continue
+        for b in m.bakes:
+            target=m.bake_target if b.bake_target=='INHERIT' else b.bake_target
+            if target=='DISK':
+                d=b.directory if b.use_custom_path else m.bake_directory
+                meta=os.path.join(bpy.path.abspath(d),str(b.bake_id),'meta') if d else ''
+                if meta and _on_disk(meta,b.bake_id):return True
+            elif b.bake_id in marks:return True
+    return False
+
+
+def bake_state(obj,kind,key):
+    """Bake icon for emitter and simulation step rows (read in sync, never while drawing)."""
+    try:
+        if kind=='EMIT' or (kind=='SIM' and key in {'SOFT_BODY','DYNAMICS'}):return is_baked(obj)
+        if kind=='SIM' and key=='CLOTH':return is_baked(obj,cloth=True)
+    except (AttributeError,ReferenceError):pass
+    return False
+
+
+class SF_OT_stack_baked(bpy.types.Operator):
+    bl_idname='studio_fields.stack_baked';bl_label='Baked'
+    bl_description='Baked: playback uses the cache. Free it to see changes. Click to show its settings'
+    index:IntProperty()
+    def execute(self,context):
+        wm=context.window_manager
+        if not 0<=self.index<len(wm.sf_stack):return {'CANCELLED'}
+        wm.sf_stack_index=self.index  # picking the row shows its settings, where Free is
+        return {'FINISHED'}
+
+
 LAYER_TYPES=[('MORPH','Layout Morph','MOD_ARRAY'),('COLOR','Material Transition','MATERIAL'),('GROW','Grow In','KEYFRAME_HLT'),None,
     ('BEND','Bend','MOD_SIMPLEDEFORM'),('TWIST','Twist','MOD_SIMPLEDEFORM'),('BULGE','Bulge','MOD_SIMPLEDEFORM'),('TAPER','Taper','MOD_SIMPLEDEFORM'),('SHEAR','Shear','MOD_SIMPLEDEFORM')]
 
@@ -1017,7 +1463,7 @@ def target_cloner(context):
 
 
 class SF_MT_stack_add(bpy.types.Menu):
-    bl_label='Add';bl_idname='SF_MT_stack_add'
+    bl_label='Add';bl_idname='SF_MT_stack_add';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         from .ui import iv
         L=self.layout
@@ -1211,7 +1657,7 @@ class SF_OT_stack_delete_key(bpy.types.Operator):
 KEYMAPS=[]
 
 
-CLASSES=(SF_OT_stack_tag,SF_OT_stack_watch,SF_OT_stack_drag_start,SF_OT_stack_delete_key,SF_MT_stack_add,SF_OT_stack_add_layer,SF_OT_stack_new_collection,SF_StackItem,SF_UL_stack,SF_OT_stack_collapse,SF_OT_stack_move,SF_OT_stack_remove,SF_OT_stack_duplicate,SF_OT_stack_drag,SF_OT_stack_select,SF_OT_stack_toggle)
+CLASSES=(SF_OT_stack_tag,SF_OT_stack_watch,SF_OT_stack_drag_start,SF_OT_stack_delete_key,SF_MT_stack_add,SF_OT_stack_add_layer,SF_OT_stack_new_collection,SF_StackItem,SF_UL_stack,SF_OT_stack_collapse,SF_OT_stack_move,SF_OT_stack_remove,SF_OT_stack_duplicate,SF_OT_stack_drag,SF_OT_stack_select,SF_OT_stack_toggle,SF_OT_stack_baked)
 
 
 def register():

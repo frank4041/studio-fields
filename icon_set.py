@@ -108,6 +108,8 @@ ICONS = {
                    P((2.5, 12), (7, 12)), head(7, 12, 0, 2.2), P((21.5, 12), (17, 12)), head(17, 12, 180, 2.2)],
     'PM_CURVE': [B((3, 19), (6, 4), (18, 20), (20.5, 6)), head(20.5, 6, -70, 2.6), D(6.4, 12.6), D(11.6, 13), D(16.2, 14)],
     'PM_COLLIDE': [P((3, 20.5), (21, 20.5)), P((4.5, 4), (12, 18.5), (19, 6.5)), head(19, 6.5, -58, 2.6), D(12, 18.5)],
+    'PM_FOLLOW': [B((3, 17), (8, 9), (16, 9), (21, 17)), D(7, 10.8), D(12, 8.8), D(17, 10.8), P((12, 4), (12, 7)), head(12, 7, -90, 2.2)],
+    'PM_STICKY': [P((3, 20.5), (21, 20.5)), C(12, 15.5, 3.2), P((12, 3), (12, 10)), head(12, 10, -90, 2.4), D(7, 20.5), D(17, 20.5)],
     'PM_KILL': [C(12, 12, 8.5), P((8.2, 8.2), (15.8, 15.8)), P((8.2, 15.8), (15.8, 8.2))],
     'PM_FREEZE': [P((12+9*math.cos(math.radians(a)), 12+9*math.sin(math.radians(a))), (12-9*math.cos(math.radians(a)), 12-9*math.sin(math.radians(a)))) for a in (90, 30, 150)]
                  +[P((12+6*math.cos(math.radians(a))+3*math.cos(math.radians(a+45)), 12+6*math.sin(math.radians(a))+3*math.sin(math.radians(a+45))), (12+6*math.cos(math.radians(a)), 12+6*math.sin(math.radians(a))),

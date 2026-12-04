@@ -15,6 +15,7 @@ TOOLS={'sf_bend_controller':('sf_bend_owner','bend'),
        'sf_posemorph_controller':('sf_posemorph_owner','posemorph'),
        'sf_weightmap_controller':('sf_weightmap_owner','weightmap')}
 DEFORMERS={'BEND','TWIST','BULGE','TAPER','SHEAR'}
+OWNED={'FIELD','CLONER','EMITTER','DYNACURVE'}  # builds set tree['sf_owner']=obj and copy on a mismatch
 
 
 def partner(copy,original,ctrl):
@@ -54,4 +55,12 @@ def adopt():
         if c in rebuilt or (g is not None and g.get('sf_display') and g.get('sf_owner')!=c):
             try:displays.cage(c)
             except Exception as exc:print('Studio Fields duplicate cage:',exc)
+    # Copies of tools whose build copies a node group owned by another object (sf_owner): the
+    # timer rebuilds them, so the copy gets its own graph instead of driving the original's.
+    from . import updates
+    for o in bpy.data.objects:
+        if o.library or o.sf.kind not in OWNED:continue
+        g=o.sf.group
+        if g is not None and not g.get('sf_display') and g.get('sf_owner')!=o:
+            o.sf.needs_rebuild=True;updates.mark(o)
     return rebuilt

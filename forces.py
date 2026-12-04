@@ -38,10 +38,8 @@ def force_vector(g, owner, position, velocity, seconds):
         elif t=='ATTRACT':direction=g.vector('SCALE',away,-1.0)
         elif t=='VORTEX':direction=g.vector('NORMALIZE',g.vector('CROSS_PRODUCT',axis,away))
         elif t=='TURBULENCE':
-            noise=g.node('ShaderNodeTexNoise','Turbulence',noise_dimensions='4D')
-            g.feed(noise.inputs['Vector'],g.vector('SCALE',position,g.scalar(field,'sf.force_noise_scale',expression='1/max(v,0.001)')))
-            g.feed(noise.inputs['W'],seconds);noise.inputs['Detail'].default_value=1.0
-            direction=g.vector('SCALE',g.vector('SUBTRACT',noise.outputs['Color'],(0.5,0.5,0.5)),4.0)
+            from .noise_types import flow
+            direction=flow(g,s.force_noise_type,position,seconds,g.scalar(field,'sf.force_noise_scale',expression='1/max(v,0.001)'))
         elif t=='DRAG':direction=g.vector('SCALE',velocity,-1.0)
         else:continue
         amount=g.math('MULTIPLY',g.math('MULTIPLY',n.outputs['Influence'],g.scalar(field,'sf.force_strength')),presence(g,field,info))
@@ -141,7 +139,7 @@ class SF_OT_add_force(bpy.types.Operator):
 
 
 class SF_MT_forces(bpy.types.Menu):
-    bl_label='Forces';bl_idname='SF_MT_forces'
+    bl_label='Forces';bl_idname='SF_MT_forces';bl_options={'SEARCH_ON_KEY_PRESS'}
     def draw(self,context):
         for key,label,icon in [('WIND','Wind','FORCE_WIND'),('PUSH','Push','FORCE_FORCE'),('ATTRACT','Attract','FORCE_FORCE'),('VORTEX','Vortex','FORCE_VORTEX'),('TURBULENCE','Turbulence','FORCE_TURBULENCE'),('DRAG','Drag','FORCE_DRAG')]:
             self.layout.operator('studio_fields.add_force',text=label,icon=icon).force=key
@@ -156,7 +154,7 @@ def draw_force(layout,obj):
     if s.force_type=='NONE':
         note(box,'Pick a force to make this Field push particles, clones and (optionally) cloth. Its shape decides where.');return
     box.prop(s,'force_strength')
-    if s.force_type=='TURBULENCE':box.prop(s,'force_noise_scale')
+    if s.force_type=='TURBULENCE':box.prop(s,'force_noise_type');box.prop(s,'force_noise_scale')
     box.prop(s,'force_native')
     if s.force_native:
         box.prop(s,'force_native_strength')
