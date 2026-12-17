@@ -75,7 +75,7 @@ def copy_field_anim(src_eff,src_index,dst_eff,dst_index):
             for k in ('co','handle_left','handle_right'):setattr(b,k,tuple(getattr(a,k)))
             for k in ('interpolation','easing','handle_left_type','handle_right_type','back','amplitude','period'):
                 try:setattr(b,k,getattr(a,k))
-                except Exception:pass
+                except (AttributeError,TypeError,ValueError):pass
         new.extrapolation=fc.extrapolation;new.mute=fc.mute
         new.update()
 

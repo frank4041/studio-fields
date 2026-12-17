@@ -63,7 +63,7 @@ def sync_native(field):
         fs=field.field
         if fs is None:return
     try:fs.driver_remove('strength')
-    except Exception:pass
+    except (RuntimeError,AttributeError):pass
     if not want:
         if field.get('sf_native_force'):fs.type='NONE';del field['sf_native_force']
         return
@@ -185,5 +185,5 @@ def unregister():
     for lst,fn in ((bpy.app.handlers.frame_change_pre,frame_strengths),(bpy.app.handlers.load_post,loaded)):
         if fn in lst:lst.remove(fn)
     try:bpy.types.SF_MT_add.remove(add_menu)
-    except Exception:pass
+    except (AttributeError,ValueError):pass
     for cls in reversed(CLASSES):bpy.utils.unregister_class(cls)

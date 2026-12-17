@@ -12,6 +12,7 @@ LINK_KINDS=[('FIELD','Field','Sample a Field object and blend it into the stack'
 
 import re as _re
 _MAX_V=_re.compile(r'^\s*max\(\s*v\s*,\s*([0-9.eE+-]+)\s*\)\s*$')
+_RECIP_MAX_V=_re.compile(r'^\s*1(?:\.0)?\s*/\s*max\(\s*v\s*,\s*([0-9.eE+-]+)\s*\)\s*$')
 
 
 class Graph:
@@ -90,6 +91,11 @@ class Graph:
             out = self.math('MAXIMUM', self.scalar(obj, path), float(floor.group(1)))
             self.memo[key] = out
             return out
+        recip = _RECIP_MAX_V.match(expression)
+        if recip:
+            out = self.math('DIVIDE', 1.0, self.math('MAXIMUM', self.scalar(obj, path), float(recip.group(1))))
+            self.memo[key] = out
+            return out
         n = self.node('ShaderNodeValue')
         drive(n.outputs[0], 'default_value', obj, path, expression=expression)
         self.memo[key] = n.outputs[0]
@@ -119,7 +125,7 @@ def mix_rotation(g,factor,a,b,label='Rotation blend'):
 def tag_modifier(mod):
     """Mark a modifier as ours. Never fails if a Blender version drops custom properties on modifiers."""
     try:mod['studio_fields']=True
-    except Exception:pass
+    except (TypeError,AttributeError):pass
 
 
 def is_ours(mod):
@@ -130,14 +136,25 @@ def is_ours(mod):
 def drive(target, prop, obj, path, index=None, expression='v'):
     fc = target.driver_add(prop) if index is None else target.driver_add(prop, index)
     d = fc.driver
-    d.type = 'SCRIPTED'
-    d.expression = expression
+    if expression == 'v':
+        # Plain single-property driver: AVERAGE evaluates in C without the Python expression engine.
+        d.type = 'AVERAGE'
+    else:
+        d.type = 'SCRIPTED'
+        d.expression = expression
     var = d.variables.new()
     var.name = 'v'
     var.type = 'SINGLE_PROP'
     var.targets[0].id_type = getattr(obj, 'id_type', 'OBJECT')
     var.targets[0].id = obj
     var.targets[0].data_path = path
+
+
+def ensure_material_nodes(mat):
+    """Return mat.node_tree without touching deprecated Material.use_nodes in Blender 5.0+."""
+    if mat.node_tree is None and hasattr(mat, 'use_nodes'):
+        mat.use_nodes = True
+    return mat.node_tree
 
 
 def new_tree(name, output='NodeSocketGeometry'):
@@ -551,7 +568,7 @@ def solo_retarget(obj):
         if ad is None or tree.library:continue
         for fc in list(ad.drivers):
             d=fc.driver
-            if d.expression!='v' or len(d.variables)!=1:continue
+            if not (d.type=='AVERAGE' or (d.type=='SCRIPTED' and d.expression=='v')) or len(d.variables)!=1:continue
             var=d.variables[0];t=var.targets[0]
             if var.type!='SINGLE_PROP' or t.id!=obj:continue
             m=_SOLO_OLD.match(t.data_path)
@@ -996,7 +1013,7 @@ def build_cloner(obj,force=False):
     tree=_build_cloner(obj)
     try:
         if tree is not None:tree['sf_sig']=cloner_signature(obj)
-    except Exception:
+    except (AttributeError,ReferenceError,RuntimeError,TypeError):
         pass
     return tree
 
@@ -1245,8 +1262,7 @@ def preview_material():
     mat = bpy.data.materials.new('Studio Fields · Influence Preview')
     mat['studio_fields_preview'] = True
     mat.diffuse_color = (0.06, 0.55, 0.9, 1.0)
-    mat.use_nodes = True
-    tree = mat.node_tree
+    tree = ensure_material_nodes(mat)
     tree.nodes.clear()
     attr = tree.nodes.new('ShaderNodeAttribute')
     attr.attribute_name = '_studio_fields_influence'
@@ -1409,7 +1425,7 @@ def purge_retired():
     if not may_delete():return  # retired groups have no users; saving the file drops them
     for tree in [t for t in bpy.data.node_groups if t.get('sf_retired') and t.users==0]:
         try:bpy.data.node_groups.remove(tree)
-        except Exception:pass
+        except (RuntimeError,ReferenceError):pass
     try:
         from . import fracture;fracture.purge()
     except Exception as exc:print('Studio Fields Fracture cleanup:',exc)

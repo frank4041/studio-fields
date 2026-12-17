@@ -143,5 +143,8 @@ def test_form_starts_on_object():
     mw = em.matrix_world
     pts = [mw @ Vector(p) for p in _points(em)]
     sfh.check(len(pts) > 5, f'only {len(pts)} particles')
-    far = max(abs(p.length - 1.0) for p in pts)
-    sfh.check(far < 0.3, f'a particle is {far:.2f} off the surface')
+    # Born on the surface, then each cuts across to its own spot, so older ones sit a little
+    # inside the ball (about 0.3 at frame 6 in 0.17.0 and 0.17.1). Check the bulk, with a loose cap.
+    d = sorted(abs(p.length - 1.0) for p in pts)
+    sfh.check(d[len(d) // 2] < 0.1, f'median {d[len(d) // 2]:.2f} off the surface')
+    sfh.check(d[-1] < 0.5, f'a particle is {d[-1]:.2f} off the surface')

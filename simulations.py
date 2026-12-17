@@ -600,7 +600,7 @@ class SF_OT_sim_native(bpy.types.Operator):
             if self.mode=='SOFT_BODY' and obj.sf.sim_native!='SOFT_BODY':
                 obj.sf.sim_native='NONE';build_mesh_sim(obj)
                 try:place_floor(context,obj)
-                except Exception:pass
+                except (AttributeError,RuntimeError):pass
             obj.sf.sim_native=self.mode;obj.sf.sim_mute=False;build_mesh_sim(obj)
             return {'FINISHED'}
         if self.mode=='SOFT_BODY' and obj.sf.sim_native!='SOFT_BODY':
@@ -629,7 +629,7 @@ class SF_OT_sim_native(bpy.types.Operator):
             mods=list(obj.modifiers)
             if mods.index(sim)!=len(mods)-1:obj.modifiers.move(mods.index(sim),len(mods)-1)
             try:sim.point_cache.frame_start=context.scene.frame_start;sim.point_cache.frame_end=context.scene.frame_end
-            except Exception:pass
+            except (AttributeError,RuntimeError):pass
         engine.build_cloner(obj)
         return {'FINISHED'}
 

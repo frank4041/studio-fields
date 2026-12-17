@@ -1,8 +1,8 @@
 schema_version = "1.0.0"
 id = "studio_fields"
-version = "0.17.0"
+version = "0.17.1"
 name = "Studio Fields"
-tagline = "Fields, forces, particles, dissolve, dynamics, cloners and deformers"
+tagline = "Fields, particles, dissolve, dynamics, cloners & deformers"
 maintainer = "Studio Kekere"
 type = "add-on"
 blender_version_min = "5.1.0"
@@ -16,7 +16,11 @@ paths_exclude_pattern = [
   "/.git/",
   "/.gitignore",
   "/tests/",
+  "/docs/",
+  "/sf_work/",
+  "HANDOVER.md",
   "/_backup*/",
   "*.zip",
   "*.pyc",
+  "Studio Fields 0.17 — Handover.md",
 ]

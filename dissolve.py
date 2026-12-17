@@ -7,7 +7,7 @@ Weight Maps and shaders can all read, and its Fields tab can replace the sweep.
 """
 import bpy
 from bpy.props import EnumProperty, StringProperty
-from .engine import Graph, new_tree, blend_stack, activate, presence, smoothstep, drive
+from .engine import Graph, new_tree, blend_stack, activate, presence, smoothstep, drive, ensure_material_nodes
 from .particles import PRESET_ITEMS
 
 AXES={'POS_X':(0,False),'NEG_X':(0,True),'POS_Y':(1,False),'NEG_Y':(1,True),'POS_Z':(2,False),'NEG_Z':(2,True)}
@@ -31,8 +31,8 @@ def names(controller):
 def transparent():
     mat=next((m for m in bpy.data.materials if m.get('sf_transparent')),None)
     if mat:return mat
-    mat=bpy.data.materials.new('Studio Fields · Vanish');mat['sf_transparent']=True;mat.use_nodes=True
-    nt=mat.node_tree;nt.nodes.clear()
+    mat=bpy.data.materials.new('Studio Fields · Vanish');mat['sf_transparent']=True
+    nt=ensure_material_nodes(mat);nt.nodes.clear()
     t=nt.nodes.new('ShaderNodeBsdfTransparent');o=nt.nodes.new('ShaderNodeOutputMaterial');nt.links.new(t.outputs[0],o.inputs['Surface'])
     mat.surface_render_method='DITHERED';return mat
 
@@ -44,9 +44,9 @@ def material(controller,base,target):
     key=f'dissolve:{base.name_full}'
     mat=next((m for m in bpy.data.materials if m.get('sf_mix_owner')==controller and m.get('sf_mix_key')==key),None)
     if mat is None:mat=bpy.data.materials.new('SF Dissolve · '+base.name)
-    mat['sf_mix_owner']=controller;mat['sf_mix_key']=key;mat.use_nodes=True
+    mat['sf_mix_owner']=controller;mat['sf_mix_key']=key
     mat.surface_render_method='DITHERED';mat.diffuse_color=base.diffuse_color
-    nt=mat.node_tree
+    nt=ensure_material_nodes(mat)
     if nt.animation_data:nt.animation_data_clear()
     nt.nodes.clear()
     a=nt.nodes.new('ShaderNodeGroup');a.node_tree=shader_group(base,controller,key+':A');a.location=(-400,200)
@@ -346,5 +346,5 @@ def register():
 
 def unregister():
     try:bpy.types.SF_MT_add.remove(add_menu)
-    except Exception:pass
+    except (AttributeError,ValueError):pass
     for cls in reversed(CLASSES):bpy.utils.unregister_class(cls)

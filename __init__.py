@@ -8,9 +8,9 @@ from .particles import PMOD_ITEMS
 from .noise_types import TYPES as NOISE_TYPES
 
 bl_info = {
-    'name': 'Studio Fields', 'author': 'Studio Kekere', 'version': (0, 17, 0),
+    'name': 'Studio Fields', 'author': 'Studio Kekere', 'version': (0, 17, 1),
     'blender': (5, 1, 0), 'location': '3D View > Studio Fields / N > Studio Fields / Modifier Properties',
-    'description': 'Cloners, Fields, field modifiers, Weight Maps, DynaCurve and five field-driven deformers and Track Object',
+    'description': 'Fields, forces, particles, dissolve, dynamics, cloners, deformers and DynaCurve',
     'category': 'Object',
 }
 
@@ -43,46 +43,43 @@ def refresh_cloner(self, context):
     if isinstance(owner,bpy.types.Object):
         owner.sf.needs_rebuild=True
 
+def _sync_managed_source(o):
+    src=o.sf.dyna_mesh if o.sf.kind=='DYNACURVE' else o.sf.source
+    if src is None:return
+    from . import scene_tools
+    ctx=bpy.context
+    if o.sf.manage_source:scene_tools.organize(src,ctx.scene,ctx.view_layer)
+    elif not scene_tools.restore(src,ctx.scene,ctx.view_layer):
+        try:src.hide_set(False)
+        except RuntimeError:pass
+
 def manage_source_update(self, context):
     """Hide or show the source right away (on the next tick: callbacks never edit data)."""
     refresh_cloner(self, context)
-    owner=self.id_data
-    if not isinstance(owner,bpy.types.Object):return
-    name=owner.name
-    def later(n=name):
-        o=bpy.data.objects.get(n)
-        if o is None:return None
-        src=o.sf.dyna_mesh if o.sf.kind=='DYNACURVE' else o.sf.source
-        if src is None:return None
-        from . import scene_tools
-        ctx=bpy.context
-        try:
-            if o.sf.manage_source:scene_tools.organize(src,ctx.scene,ctx.view_layer)
-            elif not scene_tools.restore(src,ctx.scene,ctx.view_layer):
-                try:src.hide_set(False)
-                except RuntimeError:pass
-        except Exception as exc:print('Studio Fields source:',exc)
-        return None
-    bpy.app.timers.register(later,first_interval=0.0)
+    from . import updates
+    updates.defer(self.id_data, 'manage_source', _sync_managed_source)
 
 EFFECTOR_LABELS={'PLAIN':'Plain','RANDOM':'Random','STEP':'Step','TARGET':'Target','FORMULA':'Formula'}
 
-def effector_type_update(self, context):
-    """Switching type renames an auto-named effector (Step Effector -> Plain Effector) and the
-    cloner layers that show it. Names you typed yourself are left alone."""
-    refresh_cloner(self, context)
-    obj=self.id_data
-    if not isinstance(obj,bpy.types.Object) or obj.sf.kind!='EFFECTOR':return
+def _rename_effector(obj):
+    if obj.sf.kind!='EFFECTOR':return
     import re
     m=re.fullmatch(r'(Plain|Random|Step|Target|Formula) Effector(\.\d{3})?',obj.name)
     if not m:return
-    new=EFFECTOR_LABELS.get(self.effector_type,'Plain')+' Effector'
+    new=EFFECTOR_LABELS.get(obj.sf.effector_type,'Plain')+' Effector'
     if obj.name.startswith(new):return
     obj.name=new
     for o in bpy.data.objects:
         if o.sf.kind=='CLONER':
             for l in o.sf.effects:
                 if l.layer_type=='EFFECTOR' and l.effector==obj:l.name=obj.name
+
+def effector_type_update(self, context):
+    """Switching type renames an auto-named effector (Step Effector -> Plain Effector) and the
+    cloner layers that show it. Names you typed yourself are left alone. Deferred off-callback."""
+    refresh_cloner(self, context)
+    from . import updates
+    updates.defer(self.id_data, 'effector_rename', _rename_effector)
 
 def get_line_start(self):
     return 0 if not self.clone_centered else self.line_mode_store
@@ -163,30 +160,30 @@ def set_alignment(self, value):
     self.axis_pending=True
     _schedule_axis_fit(self.id_data)
 
+def _place_paper(owner):
+    if owner.sf.paper_preset!='NONE':
+        from . import bend
+        bend.place_paper(owner)
+
 def paper_update(self, context):
     owner=self.id_data
     if isinstance(owner,bpy.types.Object) and owner.sf.paper_preset!='NONE':
-        try:
-            from . import bend;bend.place_paper(owner)
-        except Exception as exc:print('Studio Fields paper:',exc)
+        from . import updates
+        updates.defer(owner, 'paper_place', _place_paper)
 
-def _axis_fit_now(name):
-    obj=bpy.data.objects.get(name)
-    if obj is not None and obj.sf.axis_pending:
-        try:
-            from . import panel;panel.apply_object(obj)
-        except Exception as exc:print('Studio Fields alignment:',exc)
-    return None
+def _axis_fit_now(obj):
+    if obj.sf.axis_pending:
+        from . import panel
+        panel.apply_object(obj)
 
 
 def _schedule_axis_fit(owner):
-    """Run the Apply path for this controller on the next event-loop tick.
+    """Run the Apply path for this controller on the next pump tick.
 
     Property update callbacks may not evaluate the depsgraph, so the fit is
-    deferred by a 0-second timer instead of waiting for Auto Apply."""
-    if isinstance(owner,bpy.types.Object):
-        name=owner.name
-        bpy.app.timers.register((lambda n=name:_axis_fit_now(n)),first_interval=0.0)
+    deferred through updates.defer instead of an untracked timer."""
+    from . import updates
+    updates.defer(owner, 'axis_fit', _axis_fit_now)
 
 
 def bend_axis_update(self, context):
@@ -199,24 +196,22 @@ def bend_axis_update(self, context):
     _schedule_axis_fit(owner)
 
 
+def _refit_deform_space(o, path):
+    try:item=o.path_resolve(path)
+    except ValueError:return
+    from . import deform_layers, engine
+    deform_layers.fit_layer(o,item)
+    engine.build_cloner(o)
+
+
 def deform_space_update(self, context):
     """Changing Space re-fits the layer's cage to the new frame, then rebuilds."""
     refresh_cloner(self, context)
     owner=self.id_data
     if not isinstance(owner,bpy.types.Object):return
-    name=owner.name;path=self.path_from_id()
-    def later(n=name,p=path):
-        o=bpy.data.objects.get(n)
-        if o is None:return None
-        try:item=o.path_resolve(p)
-        except ValueError:return None
-        from . import deform_layers, engine
-        try:
-            deform_layers.fit_layer(o,item)
-            engine.build_cloner(o)
-        except Exception as exc:print('Studio Fields space:',exc)
-        return None
-    bpy.app.timers.register(later,first_interval=0.0)
+    path=self.path_from_id()
+    from . import updates
+    updates.defer(owner, ('deform_space', path), lambda o, p=path: _refit_deform_space(o, p))
 
 
 def shared_scene(owner,display):
@@ -354,6 +349,10 @@ class SF_Effect(bpy.types.PropertyGroup):
     p_scale: FloatProperty(name='Size',default=1.0,min=0.001,soft_max=10,update=touch,description='Size of the noise pattern in metres')
     p_detail: FloatProperty(name='Detail',default=1.0,min=0.0,max=15.0,update=touch)
     p_speed: FloatProperty(name='Evolve',default=0.5,min=0.0,soft_max=5,update=touch,description='How fast the pattern changes over time')
+    p_layers: IntProperty(name='Fine Layers',default=1,min=1,max=5,update=refresh_cloner,description='Extra, smaller copies of the pattern stacked on top: more layers give finer, more detailed curls and wisps')
+    p_layer_size: FloatProperty(name='Layer Size',default=0.45,min=0.1,max=0.9,update=touch,description='How much smaller each extra layer is than the one before')
+    p_layer_strength: FloatProperty(name='Layer Strength',default=0.6,min=0.0,max=1.5,update=touch,description='How strong each extra layer is compared to the one before')
+    p_drift: FloatProperty(name='Drift',default=0.0,soft_min=-20.0,soft_max=20.0,update=touch,description='Steady travel speed along this object\'s arrow (−Z) while particles follow the curls. Rotate the object to aim it')
     p_rate: FloatProperty(name='Grip',default=2.0,min=0.0,soft_max=50,update=touch,description='How quickly particles take on this motion. High = instantly')
     p_min: FloatProperty(name='Min',default=0.0,min=0.0,soft_max=50,update=touch)
     p_pull: FloatProperty(name='Pull',default=1.0,soft_min=-20,soft_max=20,update=touch)
@@ -819,6 +818,12 @@ class SF_Settings(bpy.types.PropertyGroup):
     group: PointerProperty(type=bpy.types.NodeTree)
 
 CLASSES = (SF_ControllerGate, SF_FieldLink, SF_Effect, SF_PoseKey, SF_Settings)
+# Core modules registered in order and unregistered in exact reverse order.
+CORE_MODULES = (
+    'icons', 'updates', 'migrations', 'bend', 'ui', 'guides', 'shelf', 'handles',
+    'weightmap', 'particles', 'dissolve', 'forces', 'dynamics', 'simulations',
+    'panel', 'stack', 'posemorph', 'shader_nodes',
+)
 # Newer parts, registered after everything else (each may define register/unregister).
 # A name whose file does not exist is skipped.
 EXTRA_MODULES = ('field_preview', 'hud', 'pgizmos', 'pmod_presets')
@@ -827,11 +832,14 @@ def _all_operator_classes():
     import importlib
     for name in ['bend','dissolve','posemorph','simulations','stack','ui','weightmap','panel','particles','shelf','dynamics','forces','conform','layers','materials']:
         try:mod=importlib.import_module(__name__+'.'+name)
-        except Exception:continue
+        except Exception as exc:
+            print(f'Studio Fields: operator scan skipped {name}: {exc}')
+            continue
         for value in vars(mod).values():
             if isinstance(value,type) and issubclass(value,bpy.types.Operator) and value is not bpy.types.Operator:yield value
 
 def register():
+    import importlib
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Object.sf = PointerProperty(type=SF_Settings)
@@ -840,43 +848,8 @@ def register():
     for cls in api.CLASSES+timeoffset.CLASSES+multimaterial.CLASSES:
         bpy.utils.register_class(cls)
     timeoffset.register()
-    from . import icons
-    icons.register()
-    from . import updates
-    updates.register()
-    from . import migrations
-    migrations.register()
-    from . import bend
-    bend.register()
-    from . import ui
-    ui.register()
-    from . import guides
-    guides.register()
-    from . import shelf
-    shelf.register()
-    from . import handles
-    handles.register()
-    from . import weightmap
-    weightmap.register()
-    from . import particles
-    particles.register()
-    from . import dissolve
-    dissolve.register()
-    from . import forces
-    forces.register()
-    from . import dynamics
-    dynamics.register()
-    from . import simulations
-    simulations.register()
-    from . import panel
-    panel.register()
-    from . import stack
-    stack.register()
-    from . import posemorph
-    posemorph.register()
-    from . import shader_nodes
-    shader_nodes.register()
-    import importlib
+    for name in CORE_MODULES:
+        importlib.import_module(__name__+'.'+name).register()
     for name in EXTRA_MODULES:
         try:mod=importlib.import_module(__name__+'.'+name)
         except ModuleNotFoundError as exc:
@@ -892,7 +865,7 @@ def unregister():
         try:
             if hasattr(mod,'unregister'):mod.unregister()
         except Exception as exc:print('Studio Fields: unregister',name,exc)
-    for name in ['shader_nodes','icons','posemorph','stack','panel','simulations','dynamics', 'forces', 'dissolve', 'particles', 'weightmap', 'migrations', 'shelf', 'handles', 'updates', 'guides', 'ui', 'bend']:
+    for name in reversed(CORE_MODULES):
         # Keep going if one part fails so nothing stays half-registered.
         try:importlib.import_module(__name__+'.'+name).unregister()
         except Exception as exc:print('Studio Fields: unregister',name,exc)

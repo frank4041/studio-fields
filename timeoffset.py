@@ -64,7 +64,7 @@ def _transform_fcurves(src):
     if not out and hasattr(a, 'fcurves'):
         try:
             out.extend(fc for fc in a.fcurves if fc.data_path in TRANSFORM_PATHS)
-        except Exception:
+        except (AttributeError, RuntimeError):
             pass
     return out
 
@@ -353,7 +353,7 @@ class SF_OT_time_cache_bake(bpy.types.Operator):
         if status:
             try:
                 self._workspace.status_text_set(None)
-            except Exception:  # the workspace may be going away with its window
+            except (AttributeError, ReferenceError, RuntimeError):  # the workspace may be going away with its window
                 pass
 
     def _stop(self, context, b):

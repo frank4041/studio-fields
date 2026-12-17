@@ -288,7 +288,7 @@ def register():
 def unregister():
     try:
         bpy.types.NODE_MT_add.remove(_menu)
-    except Exception:
+    except (AttributeError, ValueError):
         pass
     for c in reversed(CLASSES):
         try:

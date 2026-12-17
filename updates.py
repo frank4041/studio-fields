@@ -18,6 +18,7 @@ LAST_TOOLS = None
 
 SLOW=0
 HINT={}  # objects whose settings changed (session key -> name): auto_apply adds them to its short list
+DEFERRED={}  # (session_uid, action_key) -> (last known name, fn(obj)); cleared on undo/load/unregister
 # Debug counters for tests: full walks of bpy.data.objects made by this module.
 SCANS={'resolve':0,'controllers':0,'rescan':0}
 
@@ -30,6 +31,36 @@ def mark(owner):
     except (AttributeError, ReferenceError):
         return
     HINT[key]=name;DIRTY[key]=name
+
+
+def defer(owner, action_key, fn):
+    """Queue a one-shot data edit for `owner` to run on the next pump tick (never inside a callback).
+    Keyed by (session_uid, action_key) so rapid slider drags coalesce and renames stay safe."""
+    if not isinstance(owner, bpy.types.Object):
+        return
+    try:
+        if owner.library:
+            return
+        DEFERRED[(owner.session_uid, action_key)] = (owner.name, fn)
+    except (AttributeError, ReferenceError):
+        return
+
+
+def _run_deferred():
+    if not DEFERRED:
+        return
+    pending = dict(DEFERRED)
+    DEFERRED.clear()
+    keys = {uid: name for (uid, _), (name, _) in pending.items()}
+    found = {o.session_uid: o for o in _resolve(keys)}
+    for (uid, action_key), (_, fn) in pending.items():
+        obj = found.get(uid)
+        if obj is None:
+            continue
+        try:
+            fn(obj)
+        except Exception as exc:
+            _report(f'deferred:{action_key}', exc)
 
 
 def _resolve(keys):
@@ -200,6 +231,8 @@ def _pump():
     check_lifecycle()
     if DIRTY or SCENE_DIRTY:
         flush()
+    if DEFERRED:
+        _run_deferred()
     global ADOPTED_COUNT,PUID_CHECK
     if ADOPTED_COUNT!=LAST_OBJECT_COUNT:
         # Objects were added: copies of meshes with deformers get their own setup.
@@ -264,7 +297,7 @@ def _report(where,exc):
 @persistent
 def before_history_or_load(*args):
     global OWNERS
-    DIRTY.clear();HINT.clear();OWNERS=None
+    DIRTY.clear();HINT.clear();DEFERRED.clear();OWNERS=None
 
 
 @persistent
@@ -317,7 +350,7 @@ def register():
 def unregister():
     global ENABLED
     ENABLED = False
-    DIRTY.clear()
+    DIRTY.clear();HINT.clear();DEFERRED.clear()
     if bpy.app.timers.is_registered(pump):bpy.app.timers.unregister(pump)
     for group, fn in [(bpy.app.handlers.depsgraph_update_post,check_lifecycle),
                       (bpy.app.handlers.undo_pre,before_history_or_load),

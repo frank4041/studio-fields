@@ -373,5 +373,5 @@ def unregister():
     for cls in reversed(CLASSES):
         try:
             bpy.utils.unregister_class(cls)
-        except Exception:
+        except RuntimeError:
             pass

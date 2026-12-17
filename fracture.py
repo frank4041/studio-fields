@@ -64,7 +64,7 @@ def field_value(field, world):
     if curve is not None:
         try:
             v = curve.mapping.evaluate(curve.mapping.curves[0], v)
-        except Exception:
+        except (AttributeError, IndexError, RuntimeError):
             pass
     v = min(max(v, 0.0), 1.0)
     if s.invert:
@@ -140,7 +140,7 @@ class _Evaluated:
         if self.ev is not None:
             try:
                 self.ev.to_mesh_clear()
-            except Exception:
+            except (ReferenceError, RuntimeError):
                 pass
 
 
@@ -584,7 +584,7 @@ def watch():
         try:
             if h.get('sf_cells') != cell_signature(obj, src):
                 s.needs_rebuild = True
-        except Exception:
+        except (AttributeError, ReferenceError, RuntimeError):
             pass
 
 

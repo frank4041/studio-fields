@@ -67,7 +67,7 @@ def test_each_vertex_and_face():
 def test_inside_mesh():
     bpy.ops.mesh.primitive_uv_sphere_add(radius=1.0, location=(0, 0, 0), segments=32, ring_count=16)
     ball = bpy.context.object
-    em = _em(ball, emit_mode='VOLUME', emit_rate=2400)
+    em = _em(ball, emit_mode='VOLUME', emit_rate=2400, emit_max=200000)
     sfh.play(25)  # ~1 s: ~2400
     pts = _pts(em)
     sfh.check(1600 < len(pts) < 3200, f'{len(pts)} born inside, want about 2400')

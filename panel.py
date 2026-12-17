@@ -29,7 +29,7 @@ TABS={
 TREE_KEYS=(('sf_dissolve_controller','DISSOLVE'),('sf_weightmap_controller','WEIGHTMAP'),('sf_bend_controller',None),('sf_conform_controller','CONFORM'),('sf_posemorph_controller','POSEMORPH'))
 
 
-TOOL_ICON={'MORPH':'MOD_ARRAY','COLOR':'MATERIAL','BEND':'MOD_SIMPLEDEFORM','TWIST':'MOD_SIMPLEDEFORM','BULGE':'MOD_SIMPLEDEFORM','TAPER':'MOD_SIMPLEDEFORM','SHEAR':'MOD_SIMPLEDEFORM','SIM':'PHYSICS','GROW':'KEYFRAME_HLT','TRACK':'CON_TRACKTO','TRANSFORM':'ORIENTATION_LOCAL'}
+TOOL_ICON={'MORPH':'MOD_ARRAY','COLOR':'MATERIAL','BEND':'MOD_SIMPLEDEFORM','TWIST':'MOD_SIMPLEDEFORM','BULGE':'MOD_SIMPLEDEFORM','TAPER':'MOD_SIMPLEDEFORM','SHEAR':'MOD_SIMPLEDEFORM','SIM':'PHYSICS','GROW':'KEYFRAME_HLT','TRACK':'CON_TRACKTO','STICKY':'MOD_SHRINKWRAP','FOLLOW':'MOD_SHRINKWRAP','TRANSFORM':'ORIENTATION_LOCAL'}
 
 
 def base_index(obj):
@@ -69,16 +69,20 @@ def tab_bar(layout,s,prop,items):
 def attached(obj):
     """Every Studio Fields tool that acts on, or uses, this object."""
     if obj is None:return []
+    from . import shared_scene
     out=[]
     for mod in obj.modifiers:
         tree=mod.node_group if mod.type=='NODES' else None
         if not tree:continue
         for key,kind in TREE_KEYS:
             ctrl=tree.get(key)
-            if ctrl:out.append((ctrl,KIND_LABEL.get(kind or ctrl.sf.kind,'Tool'),KIND_ICON.get(ctrl.sf.kind,'MODIFIER'),mod.name));break
+            if ctrl:
+                # A controller removed with Blender's Delete lingers in bpy.data: not a chip.
+                if shared_scene(obj,ctrl):out.append((ctrl,KIND_LABEL.get(kind or ctrl.sf.kind,'Tool'),KIND_ICON.get(ctrl.sf.kind,'MODIFIER'),mod.name))
+                break
     for other in bpy.data.objects:
-        if other.sf.kind=='EMITTER' and other.sf.emit_source==obj:out.append((other,'Particles','PARTICLES',''))
-        elif other.sf.kind=='CLONER' and other.sf.source==obj:out.append((other,'Cloned by','GRID',''))
+        if other.sf.kind=='EMITTER' and other.sf.emit_source==obj and shared_scene(obj,other):out.append((other,'Particles','PARTICLES',''))
+        elif other.sf.kind=='CLONER' and other.sf.source==obj and shared_scene(obj,other):out.append((other,'Cloned by','GRID',''))
     return out
 
 
@@ -296,7 +300,7 @@ def register():
 
 def unregister():
     try:del bpy.types.WindowManager.sf_auto_apply
-    except Exception:pass
+    except AttributeError:pass
     for cls in reversed(CLASSES):
         try:bpy.utils.unregister_class(cls)
-        except Exception:pass
+        except RuntimeError:pass

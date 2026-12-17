@@ -127,7 +127,7 @@ def enable(on):
             bpy.types.SpaceView3D.draw_handler_remove(HANDLE,'WINDOW');HANDLE=None
         STATS['rows']=[];STATS['total']=0;STATS['ms']=0.0;STATS['stale']=True
     try:_redraw()
-    except Exception:pass
+    except (AttributeError,RuntimeError):pass
 
 
 def is_on():return _on_update in bpy.app.handlers.depsgraph_update_post
@@ -162,7 +162,7 @@ def register():
     bpy.utils.register_class(VIEW3D_PT_sf_overlay)
     if _sync not in bpy.app.handlers.load_post:bpy.app.handlers.load_post.append(_sync)
     try:_sync()  # re-enabling the add-on: the toggle may still be on from before
-    except Exception:pass
+    except (AttributeError,RuntimeError):pass
 
 
 def unregister():

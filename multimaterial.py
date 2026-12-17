@@ -27,9 +27,10 @@ def build(images, name='SF Multi-Image', pick='INDEX'):
     or a random image per clone when pick == 'RANDOM'."""
     if not images:
         raise RuntimeError('Choose at least one image')
+    from .engine import ensure_material_nodes
     mat = bpy.data.materials.new(name)
-    mat.use_nodes = True
-    nodes, links = mat.node_tree.nodes, mat.node_tree.links
+    nt = ensure_material_nodes(mat)
+    nodes, links = nt.nodes, nt.links
     nodes.clear()
     out = nodes.new('ShaderNodeOutputMaterial'); out.location = (1400, 0)
     bsdf = nodes.new('ShaderNodeBsdfPrincipled'); bsdf.location = (1100, 0)

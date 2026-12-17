@@ -12,6 +12,20 @@ from bpy.props import StringProperty, EnumProperty, IntProperty
 CTRL_KEYS=('sf_dissolve_controller','sf_weightmap_controller','sf_bend_controller','sf_conform_controller','sf_posemorph_controller')
 
 
+def live_ctrl(obj,tree,keys=CTRL_KEYS):
+    """The tool controller a modifier's tree points at, or None once it was deleted.
+    Blender's Delete only unlinks a controller: it lingers in bpy.data while its own node
+    trees still point at it, and its modifier stays (inert) on the mesh until undo or Refresh."""
+    if tree is None:return None
+    from . import shared_scene
+    for k in keys:
+        c=tree.get(k)
+        if c:
+            try:return c if shared_scene(obj,c) else None
+            except ReferenceError:return None
+    return None
+
+
 def _links(effect):
     """(field, enabled, link index) for every Field slot in a stack."""
     return [(l.field,l.enabled,j) for j,l in enumerate(effect.fields) if l.kind=='FIELD' and l.field] if effect else []
@@ -45,7 +59,7 @@ def steps_for(obj):
         out.append(('SIM',k,SIM_LABEL[k]+' (simulation)','DYNAMICS',obj,sim_links(k),not s.sim_mute))
     for mod in obj.modifiers:
         tree=mod.node_group if mod.type=='NODES' else None
-        ctrl=next((tree.get(k) for k in CTRL_KEYS if tree and tree.get(k)),None) if tree else None
+        ctrl=live_ctrl(obj,tree)
         if ctrl:
             out.append(('MOD',mod.name,ctrl.name,KIND_ICON.get(ctrl.sf.kind,'MODIFIER'),ctrl,_links(ctrl.sf.effects[0] if ctrl.sf.effects else None),mod.show_viewport))
     if s.kind=='EFFECTOR':
@@ -464,6 +478,50 @@ def draw(layout,context):
     col.operator('studio_fields.stack_move',text='',icon='TRIA_DOWN').direction=1
     col.separator()
     col.operator('studio_fields.stack_duplicate',text='',icon='DUPLICATE')
+    col.operator('studio_fields.stack_copy',text='',icon='COPYDOWN')
+    col.operator('studio_fields.stack_paste',text='',icon='PASTEDOWN')
+
+
+def _row_emitter(it):
+    o=it.gowner if it is not None else None
+    return o if o is not None and o.sf.kind=='EMITTER' else None
+
+
+class SF_OT_stack_copy(bpy.types.Operator):
+    bl_idname='studio_fields.stack_copy';bl_label='Copy Particle Modifiers'
+    bl_description='Copy the selected particle modifier, or every modifier of the selected emitter, to paste onto other emitters'
+    @classmethod
+    def poll(cls,context):
+        if _row_emitter(current(context)) is None:cls.poll_message_set('Select an emitter or one of its particle modifiers');return False
+        return True
+    def execute(self,context):
+        from . import particles
+        it=current(context);em=_row_emitter(it)
+        n=particles.copy_modifiers(em,int(it.key) if it.kind=='PMOD' else -1)
+        if not n:self.report({'WARNING'},'Nothing to copy');return {'CANCELLED'}
+        self.report({'INFO'},f'Copied {n} modifier'+('s' if n>1 else ''));return {'FINISHED'}
+
+
+class SF_OT_stack_paste(bpy.types.Operator):
+    bl_idname='studio_fields.stack_paste';bl_label='Paste Particle Modifiers'
+    bl_description='Paste copied particle modifiers onto the selected emitter as its own copies. Shift+click: paste linked (shared)'
+    bl_options={'UNDO'}
+    @classmethod
+    def poll(cls,context):
+        from . import particles
+        if not particles.CLIPBOARD:cls.poll_message_set('Copy a particle modifier first');return False
+        if _row_emitter(current(context)) is None:cls.poll_message_set('Select the emitter to paste onto');return False
+        return True
+    def invoke(self,context,event):
+        self.linked=event.shift;return self.execute(context)
+    linked:bpy.props.BoolProperty(default=False,options={'SKIP_SAVE'})
+    def execute(self,context):
+        from . import particles
+        n=particles.paste_modifiers(context,[_row_emitter(current(context))],self.linked)
+        if not n:self.report({'WARNING'},'The copied modifiers are gone or already there');return {'CANCELLED'}
+        context.window_manager['_sf_stack_sig']='';sync()
+        self.report({'INFO'},f'Pasted {n} modifier'+('s' if n>1 else ''));return {'FINISHED'}
+
 
 
 class SF_OT_stack_move(bpy.types.Operator):
@@ -629,7 +687,7 @@ def copy_pmod(m):
     ad=m2.animation_data
     if ad is not None and ad.action is not None:
         try:ad.action=ad.action.copy()
-        except Exception:pass
+        except (AttributeError,RuntimeError):pass
     for c in m.users_collection:c.objects.link(m2)
     identity.repair([m,m2]);_drop_memory(m2)
     if m2.sf.effects:
@@ -746,7 +804,7 @@ def _copy_link(src,dst):
         k=prop.identifier
         if k in {'rna_type','name','curve'} or prop.is_readonly:continue
         try:setattr(dst,k,getattr(src,k))
-        except Exception:pass
+        except (AttributeError,TypeError,ValueError):pass
     if src.curve:dst.curve=src.curve.copy()
 
 
@@ -792,7 +850,7 @@ def move_sim(context,src,key,dst):
             v=getattr(ss,k)
             if getattr(prop,'is_array',False):v=tuple(v)
             try:setattr(ds,k,v)
-            except Exception:pass
+            except (AttributeError,TypeError,ValueError):pass
     i=simulations._sim_layer(src,key)
     if i is not None:
         j=simulations._sim_layer(dst,key)
@@ -989,8 +1047,9 @@ DRAG=None  # live drag state for the overlay
 
 
 def _draw_drag():
-    """Drop indicator drawn over the sidebar: a line between rows (reorder) or a box around a
-    row (put under it), green when allowed and red when not, plus a label following the cursor."""
+    """Drop indicator drawn over the sidebar. Calm by design: a blue line between rows (reorder)
+    or a soft outline around a row (put under it) only where the drop works. Where it doesn't,
+    nothing is drawn on the rows; the small label by the cursor greys out and says why."""
     d=DRAG
     if d is None:return
     ctx=bpy.context
@@ -998,28 +1057,39 @@ def _draw_drag():
     import gpu,blf
     from gpu_extras.batch import batch_for_shader
     sh=gpu.shader.from_builtin('UNIFORM_COLOR');s=d['scale']
-    ok=d['ok'];col=(.35,.85,.55,1) if ok else (1,.4,.4,1);fill=(.35,.85,.55,.14) if ok else (1,.4,.4,.12)
+    ok=d['ok']
+    try:accent=tuple(bpy.context.preferences.themes[0].user_interface.wcol_regular.inner_sel[:3])+(1.0,)
+    except Exception:accent=(.28,.55,.95,1)
     def rect(x,y,w,h,c):
         b=batch_for_shader(sh,'TRIS',{'pos':[(x,y),(x+w,y),(x+w,y+h),(x,y),(x+w,y+h),(x,y+h)]});sh.bind();sh.uniform_float('color',c);b.draw(sh)
+    def dot(cx,cy,r,c,seg=12):
+        import math
+        pts=[(cx+r*math.cos(2*math.pi*k/seg),cy+r*math.sin(2*math.pi*k/seg)) for k in range(seg)]
+        tris=[p for k in range(seg) for p in ((cx,cy),pts[k],pts[(k+1)%seg])]
+        b=batch_for_shader(sh,'TRIS',{'pos':tris});sh.bind();sh.uniform_float('color',c);b.draw(sh)
     gpu.state.blend_set('ALPHA')
     W=ctx.region.width;x0=6*s;x1=W-30*s;rh=d['row_h']
-    yc=d['y0']-(d['target']-d['index'])*rh
-    if d['where']=='ONTO':
-        y=yc-rh/2;rect(x0,y,x1-x0,rh,fill)
-        for (x,yy,w,h) in ((x0,y,x1-x0,2*s),(x0,y+rh-2*s,x1-x0,2*s),(x0,y,2*s,rh),(x1-2*s,y,2*s,rh)):rect(x,yy,w,h,col)
-    else:
-        y=yc+(rh/2 if d['where']=='ABOVE' else -rh/2)
-        indent=x0+(1.6*d['depth']+2.2)*10*s
-        rect(indent,y-1.5*s,x1-indent,3*s,col);rect(indent-3*s,y-4*s,8*s,8*s,col)
-    # floating label next to the cursor
+    # the row being dragged: dimmed, so it reads as "lifted"
+    ys=d['y0']-rh/2;rect(x0,ys,x1-x0,rh,(0,0,0,.22))
+    if ok:
+        yc=d['y0']-(d['target']-d['index'])*rh
+        if d['where']=='ONTO':
+            y=yc-rh/2;t=1.5*s
+            rect(x0,y,x1-x0,rh,accent[:3]+(.16,))
+            for (x,yy,w,h) in ((x0,y,x1-x0,t),(x0,y+rh-t,x1-x0,t),(x0,y,t,rh),(x1-t,y,t,rh)):rect(x,yy,w,h,accent[:3]+(.9,))
+        else:
+            y=yc+(rh/2 if d['where']=='ABOVE' else -rh/2)
+            indent=x0+(1.6*d['depth']+2.2)*10*s
+            rect(indent,y-1*s,x1-indent,2*s,accent);dot(indent,y,3.5*s,accent)
+    # small label next to the cursor: what will happen, or why not
     mx,my=d['mouse'];blf.size(0,int(11*s))
-    lines=[d['label'],('✓ ' if ok else '✕ ')+d['msg']]
-    tw=max(blf.dimensions(0,l)[0] for l in lines)+16*s;th=40*s
-    bx=min(mx+14*s,W-tw-4*s);by=my-th-6*s
-    rect(bx,by,tw,th,(.08,.09,.11,.95));rect(bx,by,3*s,th,col)
-    blf.color(0,.95,.96,.98,1);blf.position(0,bx+9*s,by+th-16*s,0);blf.draw(0,lines[0])
-    gpu.state.blend_set('ALPHA')
-    blf.color(0,*col[:3],1);blf.position(0,bx+9*s,by+8*s,0);blf.draw(0,lines[1])
+    text=d['msg'] if ok else d['msg']
+    tw=blf.dimensions(0,text)[0]+(22 if ok else 14)*s;th=20*s
+    bx=min(mx+16*s,W-tw-4*s);by=my-th-8*s
+    rect(bx,by,tw,th,(.1,.1,.11,.92) if ok else (.1,.1,.11,.75))
+    if ok:dot(bx+9*s,by+th/2,3*s,accent)
+    blf.color(0,*((.93,.94,.96) if ok else (.62,.62,.64)),1)
+    blf.position(0,bx+(17 if ok else 7)*s,by+6*s,0);blf.draw(0,text)
     gpu.state.blend_set('NONE')
 
 
@@ -1039,7 +1109,7 @@ class SF_OT_stack_drag(bpy.types.Operator):
         self.y0=(self.start_y if self.start_y>=0 else event.mouse_y)-self.region.y
         self.row_h=20.0*s
         DRAG={'region':self.region.as_pointer(),'scale':s,'row_h':self.row_h,'y0':self.y0,'index':self.index,'target':self.index,
-              'where':'ONTO','depth':it.depth,'label':it.label,'msg':'Move the mouse','ok':False,'mouse':(event.mouse_x-self.region.x,self.y0)}
+              'where':'ONTO','depth':it.depth,'label':it.label,'msg':'Moving '+it.label,'ok':False,'mouse':(event.mouse_x-self.region.x,self.y0)}
         self._space=bpy.types.SpaceProperties if self.area.type=='PROPERTIES' else bpy.types.SpaceView3D
         self._h=self._space.draw_handler_add(_draw_drag,(),'WINDOW' if self.area.type=='PROPERTIES' else 'UI','POST_PIXEL')
         self.action=None
@@ -1059,7 +1129,7 @@ class SF_OT_stack_drag(bpy.types.Operator):
         global DRAG
         DRAG=None
         try:self._space.draw_handler_remove(self._h,'WINDOW' if self.area.type=='PROPERTIES' else 'UI')
-        except Exception:pass
+        except (AttributeError,ValueError,RuntimeError):pass
         context.window.cursor_modal_restore();self.area.tag_redraw()
         context.window_manager['_sf_stack_sig']=''
     def modal(self,context,event):
@@ -1073,7 +1143,7 @@ class SF_OT_stack_drag(bpy.types.Operator):
                 # Started from the drag helper, so Blender records no step by itself.
                 if self.start_y>=0:
                     try:bpy.ops.ed.undo_push(message='Studio Fields: Move in Stack')
-                    except Exception:pass
+                    except RuntimeError:pass
                 return {'FINISHED'}
             return {'CANCELLED'}
         if event.type in {'ESC','RIGHTMOUSE'}:self._end(context);return {'CANCELLED'}
@@ -1451,7 +1521,7 @@ class SF_OT_stack_baked(bpy.types.Operator):
         return {'FINISHED'}
 
 
-LAYER_TYPES=[('MORPH','Layout Morph','MOD_ARRAY'),('COLOR','Material Transition','MATERIAL'),('GROW','Grow In','KEYFRAME_HLT'),None,
+LAYER_TYPES=[('MORPH','Layout Morph','MOD_ARRAY'),('COLOR','Material Transition','MATERIAL'),('GROW','Grow In','KEYFRAME_HLT'),('STICKY','Sticky','MOD_SHRINKWRAP'),('FOLLOW','Follow Geo','MOD_SHRINKWRAP'),None,
     ('BEND','Bend','MOD_SIMPLEDEFORM'),('TWIST','Twist','MOD_SIMPLEDEFORM'),('BULGE','Bulge','MOD_SIMPLEDEFORM'),('TAPER','Taper','MOD_SIMPLEDEFORM'),('SHEAR','Shear','MOD_SIMPLEDEFORM')]
 
 
@@ -1587,7 +1657,7 @@ class SF_OT_stack_watch(bpy.types.Operator):
         return {'RUNNING_MODAL','PASS_THROUGH'}
     def _stop(self,context):
         try:context.window_manager.event_timer_remove(self._timer)
-        except Exception:pass
+        except (AttributeError,ValueError,RuntimeError):pass
     def modal(self,context,event):
         if not WATCH['running']:
             self._stop(context);return {'CANCELLED','PASS_THROUGH'}
@@ -1657,7 +1727,7 @@ class SF_OT_stack_delete_key(bpy.types.Operator):
 KEYMAPS=[]
 
 
-CLASSES=(SF_OT_stack_tag,SF_OT_stack_watch,SF_OT_stack_drag_start,SF_OT_stack_delete_key,SF_MT_stack_add,SF_OT_stack_add_layer,SF_OT_stack_new_collection,SF_StackItem,SF_UL_stack,SF_OT_stack_collapse,SF_OT_stack_move,SF_OT_stack_remove,SF_OT_stack_duplicate,SF_OT_stack_drag,SF_OT_stack_select,SF_OT_stack_toggle,SF_OT_stack_baked)
+CLASSES=(SF_OT_stack_tag,SF_OT_stack_watch,SF_OT_stack_drag_start,SF_OT_stack_delete_key,SF_MT_stack_add,SF_OT_stack_add_layer,SF_OT_stack_new_collection,SF_StackItem,SF_UL_stack,SF_OT_stack_collapse,SF_OT_stack_move,SF_OT_stack_remove,SF_OT_stack_duplicate,SF_OT_stack_copy,SF_OT_stack_paste,SF_OT_stack_drag,SF_OT_stack_select,SF_OT_stack_toggle,SF_OT_stack_baked)
 
 
 def register():
@@ -1681,11 +1751,11 @@ def unregister():
     if _restart_watch in bpy.app.handlers.load_post:bpy.app.handlers.load_post.remove(_restart_watch)
     for km,kmi in KEYMAPS:
         try:km.keymap_items.remove(kmi)
-        except Exception:pass
+        except (AttributeError,RuntimeError,ReferenceError):pass
     KEYMAPS.clear()
     for name in ('sf_stack_scope','sf_stack_index','sf_stack'):
         try:delattr(bpy.types.WindowManager,name)
-        except Exception:pass
+        except AttributeError:pass
     for cls in reversed(CLASSES):
         try:bpy.utils.unregister_class(cls)
-        except Exception:pass
+        except RuntimeError:pass

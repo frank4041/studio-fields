@@ -257,5 +257,5 @@ def register():
 
 def unregister():
     try:bpy.types.SF_MT_add.remove(add_menu)
-    except Exception:pass
+    except (AttributeError,ValueError):pass
     for cls in reversed(CLASSES):bpy.utils.unregister_class(cls)

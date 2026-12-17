@@ -152,19 +152,25 @@ def build():
     import bpy.utils.previews
     if PREVIEWS is not None:
         bpy.utils.previews.remove(PREVIEWS)
-    PREVIEWS=bpy.utils.previews.new()
-    d=folder()
-    for name in NAMES:
-        rgb=colour(name);found=design(name)
-        if found:
-            from .icon_set import DOT_RADIUS
-            strokes,dots=found;args=dict(dots=dots,dot_radius=DOT_RADIUS)
-        else:strokes,dots,args=paths(name),[],{}
-        key=hashlib.md5((VERSION+repr(strokes)+repr(dots)+repr(rgb)).encode()).hexdigest()[:10]
-        path=os.path.join(d,f'{name.lower()}_{key}.png')
-        if not os.path.exists(path):
-            with open(path,'wb') as f:f.write(render(strokes,rgb,**args))
-        PREVIEWS.load(name,path,'IMAGE')
+        PREVIEWS=None
+    pcoll=bpy.utils.previews.new()
+    try:
+        d=folder()
+        for name in NAMES:
+            rgb=colour(name);found=design(name)
+            if found:
+                from .icon_set import DOT_RADIUS
+                strokes,dots=found;args=dict(dots=dots,dot_radius=DOT_RADIUS)
+            else:strokes,dots,args=paths(name),[],{}
+            key=hashlib.md5((VERSION+repr(strokes)+repr(dots)+repr(rgb)).encode()).hexdigest()[:10]
+            path=os.path.join(d,f'{name.lower()}_{key}.png')
+            if not os.path.exists(path):
+                with open(path,'wb') as f:f.write(render(strokes,rgb,**args))
+            pcoll.load(name,path,'IMAGE')
+    except Exception:
+        bpy.utils.previews.remove(pcoll)
+        raise
+    PREVIEWS=pcoll
 
 
 def get(name):
@@ -190,7 +196,7 @@ def recolour_once():
         if obj.library or obj.sf.kind in {'NONE','EMITTER'}:continue
         if obj.sf.kind=='CLONER' and obj.sf.source:continue
         try:obj.color=(*kind_colour(obj),1.0)
-        except Exception:pass
+        except (AttributeError,ReferenceError,TypeError):pass
 
 
 def register():

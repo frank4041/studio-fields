@@ -291,7 +291,7 @@ class SF_OT_toggle_shelf(bpy.types.Operator):
                         if not message:
                             label=next((l for k,l,_ in sum(CHILDREN.values(),[]) if k==hovered),hovered)
                             try:bpy.ops.ed.undo_push(message='Studio Fields: '+label)
-                            except Exception:pass
+                            except RuntimeError:pass
                 match.tag_redraw();return {'RUNNING_MODAL'}
             if event.type in {'LEFTMOUSE','RIGHTMOUSE'}:return {'RUNNING_MODAL'}
         if STATE['group'] and event.type=='LEFTMOUSE' and event.value=='PRESS':STATE['group']='';match.tag_redraw()

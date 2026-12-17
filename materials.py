@@ -6,7 +6,7 @@ from . import engine
 def fallback():
     mat=next((m for m in bpy.data.materials if m.get('sf_neutral')),None)
     if not mat:
-        mat=bpy.data.materials.new('Studio Fields · neutral base');mat.use_nodes=True;mat['sf_neutral']=True
+        mat=bpy.data.materials.new('Studio Fields · neutral base');engine.ensure_material_nodes(mat);mat['sf_neutral']=True
         mat.diffuse_color=(.45,.45,.45,1)
     return mat
 
@@ -27,7 +27,7 @@ def shader_group(material,owner,key):
     if not len(tree.interface.items_tree):
         for label,typ in [('Surface','NodeSocketShader'),('Volume','NodeSocketShader'),('Displacement','NodeSocketVector')]:tree.interface.new_socket(name=label,in_out='OUTPUT',socket_type=typ)
     out=tree.nodes.new('NodeGroupOutput')
-    if not material.use_nodes or not material.node_tree:
+    if not material.node_tree:
         bs=tree.nodes.new('ShaderNodeBsdfPrincipled');bs.inputs['Base Color'].default_value=material.diffuse_color;bs.inputs['Roughness'].default_value=material.roughness;bs.inputs['Metallic'].default_value=material.metallic
         tree.links.new(bs.outputs[0],out.inputs['Surface']);return tree
     src=material.node_tree
@@ -74,8 +74,8 @@ def mixed(owner,index,base,target,attribute):
     key=f'{index}:{base.name_full}'
     mat=next((m for m in bpy.data.materials if m.get('sf_mix_owner')==owner and m.get('sf_mix_key')==key),None)
     if mat is None:mat=bpy.data.materials.new('SF blend · '+base.name+' → '+target.name)
-    mat['sf_mix_owner']=owner;mat['sf_mix_key']=key;mat.use_nodes=True
-    tree=mat.node_tree;tree.nodes.clear()
+    mat['sf_mix_owner']=owner;mat['sf_mix_key']=key
+    tree=engine.ensure_material_nodes(mat);tree.nodes.clear()
     a=tree.nodes.new('ShaderNodeGroup');a.node_tree=shader_group(base,owner,key+':A')
     b=tree.nodes.new('ShaderNodeGroup');b.node_tree=shader_group(target,owner,key+':B')
     attr=tree.nodes.new('ShaderNodeAttribute');attr.attribute_name=attribute;attr.attribute_type='GEOMETRY'
@@ -95,7 +95,7 @@ def gradient(owner,effect,attribute):
     mat=effect.gradient_material
     if mat is None or mat.get('sf_gradient_owner')!=owner:
         if True:
-            mat=bpy.data.materials.new('SF gradient · '+owner.name);mat.use_nodes=True;tree=mat.node_tree;tree.nodes.clear()
+            mat=bpy.data.materials.new('SF gradient · '+owner.name);tree=engine.ensure_material_nodes(mat);tree.nodes.clear()
             out=tree.nodes.new('ShaderNodeOutputMaterial');out.location=(600,0)
             bsdf=tree.nodes.new('ShaderNodeBsdfPrincipled');bsdf.location=(300,0)
             ramp=tree.nodes.new('ShaderNodeValToRGB');ramp.location=(0,0);ramp.label='Studio Fields gradient'

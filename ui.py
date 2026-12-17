@@ -29,10 +29,12 @@ def editor_object(context):
     legacy=obj.get('sf_cage_owner')
     if legacy:return legacy
     keys=('sf_bend_controller','sf_conform_controller','sf_posemorph_controller','sf_dissolve_controller','sf_weightmap_controller')
-    managed=[m for m in obj.modifiers if m.type=='NODES' and m.node_group and any(m.node_group.get(k) for k in keys)]
+    from .stack import live_ctrl
+    # Deleted controllers linger in bpy.data while their trees point at them: never open one.
+    managed={m:c for m in obj.modifiers if m.type=='NODES' for c in [live_ctrl(obj,m.node_group,keys)] if c}
     active=obj.modifiers.active
-    mod=active if active in managed else (managed[-1] if managed else None)
-    return next((mod.node_group.get(k) for k in keys if mod.node_group.get(k)),obj) if mod else obj
+    mod=active if active in managed else (list(managed)[-1] if managed else None)
+    return managed[mod] if mod else obj
 
 
 def cloner(context):
@@ -265,7 +267,7 @@ class SF_OT_effect_add(bpy.types.Operator):
     bl_idname = 'studio_fields.effect_add'
     bl_label = 'Add Effect Layer'
     bl_description = 'Add a non-destructive layer; evaluated from top to bottom'
-    layer_type: EnumProperty(items=[('TRANSFORM','Transform',''),('MORPH','Layout Morph',''),('COLOR','Material Transition',''),('BEND','Bend',''),('TWIST','Twist',''),('BULGE','Bulge',''),('TAPER','Taper',''),('SHEAR','Shear',''),('SIM','Simulation Amount',''),('GROW','Grow In',''),('TRACK','Track Object','')],default='TRANSFORM')
+    layer_type: EnumProperty(items=[('TRANSFORM','Transform',''),('MORPH','Layout Morph',''),('COLOR','Material Transition',''),('BEND','Bend',''),('TWIST','Twist',''),('BULGE','Bulge',''),('TAPER','Taper',''),('SHEAR','Shear',''),('SIM','Simulation Amount',''),('GROW','Grow In',''),('TRACK','Track Object',''),('STICKY','Sticky',''),('FOLLOW','Follow Geo','')],default='TRANSFORM')
     bl_options = {'UNDO'}
 
     @classmethod
@@ -282,7 +284,7 @@ class SF_OT_effect_add(bpy.types.Operator):
             item.count_x=obj.sf.count_x;item.count_y=obj.sf.count_y
             item.grid_step=tuple(obj.sf.grid_step);item.spacing=obj.sf.spacing
             item.radial_radius=max(1.0,obj.sf.radial_radius)
-        item.name = {'MORPH':'Layout Morph','COLOR':'Material Transition','TRANSFORM':'Transform','BEND':'Bend','TWIST':'Twist','BULGE':'Bulge','TAPER':'Taper','SHEAR':'Shear','SIM':'Simulation Amount','GROW':'Grow In','TRACK':'Track Object'}[self.layer_type]
+        item.name = {'MORPH':'Layout Morph','COLOR':'Material Transition','TRANSFORM':'Transform','BEND':'Bend','TWIST':'Twist','BULGE':'Bulge','TAPER':'Taper','SHEAR':'Shear','SIM':'Simulation Amount','GROW':'Grow In','TRACK':'Track Object','STICKY':'Sticky','FOLLOW':'Follow Geo'}[self.layer_type]
         if self.layer_type=='COLOR':
             item.material_mode='GRADIENT'
             from . import materials
@@ -294,6 +296,16 @@ class SF_OT_effect_add(bpy.types.Operator):
             # Field mode is on by default, so make Far reach every clone to start with.
             reach=(obj.matrix_world.translation-item.track_target.matrix_world.translation).length if item.track_target else 0.0
             item.track_far=max(10.0,(reach+max(obj.dimensions))/max(max(obj.matrix_world.to_scale()),1e-4)*1.2)
+        if self.layer_type in {'STICKY','FOLLOW'}:
+            # Pick a selected mesh, else the first mesh in the scene, so the layer works straight away.
+            choices=[o for o in context.selected_objects if o!=obj and o.type=='MESH' and not engine.source_cycle(obj,o)]
+            if not choices:
+                choices=[o for o in bpy.data.objects if o!=obj and o.type=='MESH' and not engine.source_cycle(obj,o)
+                         and o.visible_get()]
+            if choices:item.surface_target=choices[0]
+            # Sticky glues to the surface; Follow Geo keeps a small standoff and stands on the normal.
+            item.surface_offset=0.25 if self.layer_type=='FOLLOW' else 0.0
+            item.surface_align=1.0 if self.layer_type=='FOLLOW' else 0.0
         obj.sf.active_effect = len(obj.sf.effects) - 1
         if self.layer_type in {'BEND','TWIST','BULGE','TAPER','SHEAR'}:
             from . import deform_layers
@@ -372,6 +384,8 @@ class SF_MT_effect_layers(bpy.types.Menu):
         self.layout.operator('studio_fields.effect_add',text='Twist',icon='MOD_SIMPLEDEFORM').layer_type='TWIST'
         for kind in ('BULGE','TAPER','SHEAR'):self.layout.operator('studio_fields.effect_add',text=kind.title(),icon='MOD_SIMPLEDEFORM').layer_type=kind
         self.layout.operator('studio_fields.effect_add',text='Track Object',icon='CON_TRACKTO').layer_type='TRACK'
+        self.layout.operator('studio_fields.effect_add',text='Sticky',icon='MOD_SHRINKWRAP').layer_type='STICKY'
+        self.layout.operator('studio_fields.effect_add',text='Follow Geo',icon='MOD_SHRINKWRAP').layer_type='FOLLOW'
         self.layout.separator()
         self.layout.operator('studio_fields.effect_add',text='Grow In',icon='KEYFRAME_HLT').layer_type='GROW'
 
@@ -664,7 +678,7 @@ class SF_UL_effects(bpy.types.UIList):
         row=layout.row(align=True)
         row.prop(item,'enabled',text='')
         body=row.row(align=True);body.active=item.enabled
-        body.prop(item,'name',text='',emboss=False,icon={'MORPH':'MOD_ARRAY','COLOR':'MATERIAL','BEND':'MOD_SIMPLEDEFORM','TWIST':'MOD_SIMPLEDEFORM','BULGE':'MOD_SIMPLEDEFORM','TAPER':'MOD_SIMPLEDEFORM','SHEAR':'MOD_SIMPLEDEFORM','SIM':'PHYSICS','GROW':'KEYFRAME_HLT','TRACK':'CON_TRACKTO'}.get(item.layer_type,'ORIENTATION_LOCAL'))
+        body.prop(item,'name',text='',emboss=False,icon={'MORPH':'MOD_ARRAY','COLOR':'MATERIAL','BEND':'MOD_SIMPLEDEFORM','TWIST':'MOD_SIMPLEDEFORM','BULGE':'MOD_SIMPLEDEFORM','TAPER':'MOD_SIMPLEDEFORM','SHEAR':'MOD_SIMPLEDEFORM','SIM':'PHYSICS','GROW':'KEYFRAME_HLT','TRACK':'CON_TRACKTO','STICKY':'MOD_SHRINKWRAP','FOLLOW':'MOD_SHRINKWRAP'}.get(item.layer_type,'ORIENTATION_LOCAL'))
     def filter_items(self,context,data,propname):
         items=getattr(data,propname)
         # A simulation's Fields live with the simulation, not in the layer list.
@@ -1003,7 +1017,7 @@ def draw_effects(layout,context):
         return
     detail=section(layout,'layer_settings',item.name or 'Settings')
     if detail is None:return
-    detail.label(text={'MORPH':'Layout Morph','COLOR':'Material Transition','BEND':'Bend','TWIST':'Twist','BULGE':'Bulge','TAPER':'Taper','SHEAR':'Shear','SIM':'Simulation Amount','GROW':'Grow In','TRACK':'Track Object'}.get(item.layer_type,'Transform'),icon={'MORPH':'MOD_ARRAY','COLOR':'MATERIAL','BEND':'MOD_SIMPLEDEFORM','TWIST':'MOD_SIMPLEDEFORM','BULGE':'MOD_SIMPLEDEFORM','TAPER':'MOD_SIMPLEDEFORM','SHEAR':'MOD_SIMPLEDEFORM','SIM':'PHYSICS','GROW':'KEYFRAME_HLT','TRACK':'CON_TRACKTO'}.get(item.layer_type,'ORIENTATION_LOCAL'))
+    detail.label(text={'MORPH':'Layout Morph','COLOR':'Material Transition','BEND':'Bend','TWIST':'Twist','BULGE':'Bulge','TAPER':'Taper','SHEAR':'Shear','SIM':'Simulation Amount','GROW':'Grow In','TRACK':'Track Object','STICKY':'Sticky','FOLLOW':'Follow Geo'}.get(item.layer_type,'Transform'),icon={'MORPH':'MOD_ARRAY','COLOR':'MATERIAL','BEND':'MOD_SIMPLEDEFORM','TWIST':'MOD_SIMPLEDEFORM','BULGE':'MOD_SIMPLEDEFORM','TAPER':'MOD_SIMPLEDEFORM','SHEAR':'MOD_SIMPLEDEFORM','SIM':'PHYSICS','GROW':'KEYFRAME_HLT','TRACK':'CON_TRACKTO','STICKY':'MOD_SHRINKWRAP','FOLLOW':'MOD_SHRINKWRAP'}.get(item.layer_type,'ORIENTATION_LOCAL'))
     detail.prop(item,'name',text='Name')
     if not item.enabled:detail.label(text='Turned off · click the eye in the Stack',icon='INFO')
     detail.prop(item,'strength',slider=True)
@@ -1058,6 +1072,27 @@ def draw_effects(layout,context):
             if not item.track_as_field:fall.prop(item,'track_falloff',text='Only clones near the target react')
             sub=fall.column(align=True);sub.active=item.track_falloff or item.track_as_field
             sub.prop(item,'track_near');sub.prop(item,'track_far');sub.prop(item,'track_invert')
+    elif item.layer_type in {'STICKY','FOLLOW'}:
+        sticky=item.layer_type=='STICKY'
+        detail.prop(item,'surface_target')
+        if item.surface_target is None:
+            note(detail,'Pick a mesh for the clones to '+('stick to' if sticky else 'follow')+'. Animated and deformed meshes work too.')
+        elif item.surface_target.type!='MESH':
+            detail.label(text='Surface layers sample mesh geometry. Pick a mesh object.',icon='ERROR')
+        elif engine.source_cycle(obj,item.surface_target):
+            note(detail,'This object depends on the cloner, which would make a loop. Choose another target.')
+        col=detail.column(align=True)
+        col.prop(item,'surface_mode')
+        col.prop(item,'surface_offset')
+        col.prop(item,'surface_reach')
+        if item.surface_mode=='FACES':col.prop(item,'surface_outside')
+        else:note(detail,'Edges samples the nearest edge instead of the nearest face.')
+        box=section(detail,'surface_align','Orientation')
+        if box:
+            box.prop(item,'surface_align',slider=True)
+            sub=box.column(align=True);sub.active=item.surface_align>0
+            sub.prop(item,'surface_axis')
+        note(detail,'Every clone snaps to the closest point on the surface.' if sticky else 'Clones keep the surface shape, hovering Offset away from it.')
     elif item.layer_type=='MORPH':
         detail.prop(item,'clone_mode',text='Target')
         mode=item.clone_mode
@@ -1597,6 +1632,8 @@ def _strip(menu,name):
 
 def register():
     global PREVIEWS
+    if PREVIEWS is not None:
+        bpy.utils.previews.remove(PREVIEWS)
     PREVIEWS=bpy.utils.previews.new()
     for shape,_,_ in [('FIELDS','Fields','')]+SHAPES:
         path=Path(__file__).parent/'icons'/(shape.lower()+'.png')
@@ -1612,10 +1649,10 @@ def unregister():
     global PREVIEWS
     bpy.types.VIEW3D_MT_add.remove(add_menu);bpy.types.VIEW3D_HT_header.remove(draw_topbar)
     try:bpy.types.OBJECT_MT_modifier_add.remove(add_modifier_menu)
-    except Exception:pass
+    except (AttributeError,ValueError):pass
     del bpy.types.WindowManager.sf_custom_guides_enabled
     for cls in reversed(CLASSES):bpy.utils.unregister_class(cls)
-    if PREVIEWS:bpy.utils.previews.remove(PREVIEWS);PREVIEWS=None
+    if PREVIEWS is not None:bpy.utils.previews.remove(PREVIEWS);PREVIEWS=None
 
 
 def draw_fracture(box,s):

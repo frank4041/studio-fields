@@ -166,8 +166,8 @@ def layers(obj,g,tree,previous,geometry,available,total):
             else:
                 bent=deform(g,obj,prefix,e,pos);bc=deform(g,obj,prefix,e,centre)
                 newpos=g.vector('ADD',pos,g.vector('SCALE',g.vector('SUBTRACT',bent,pos),w));newcentre=g.vector('ADD',centre,g.vector('SCALE',g.vector('SUBTRACT',bc,centre),w))
-        elif e.layer_type in {'SIM','GROW'}:
-            pass  # simulation controls apply on the instanced path only
+        elif e.layer_type in {'SIM','GROW','STICKY','FOLLOW'}:
+            pass  # simulation controls and surface layers apply on the instanced path only
         elif e.layer_type=='EFFECTOR':
             local=rotated(g,g.vector('SUBTRACT',pos,centre),rotation,True)
             if engine.effector_ready(obj,e):

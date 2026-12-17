@@ -268,7 +268,7 @@ def fit(controller, target=None, all_targets=False, sheet=False):
     finally:
         FIT_GUARD=False
         try:controller.sf.axis_pending=False
-        except Exception:pass
+        except (AttributeError,ReferenceError):pass
 
 
 def _fit_inner(controller, target=None, all_targets=False, sheet=False):
@@ -697,4 +697,4 @@ def register():
 def unregister():
     for cls in reversed((SF_OT_bend_add,SF_OT_bend_fit,SF_OT_bend_demo,SF_OT_bend_remove,SF_OT_attach_bend,SF_OT_detach_bend,SF_OT_bend_paper,SF_OT_paper_toggle)):
         try:bpy.utils.unregister_class(cls)
-        except Exception:pass
+        except RuntimeError:pass

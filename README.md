@@ -1,8 +1,8 @@
-# Studio Fields 0.9.0 — Blender 5.1
+# Studio Fields 0.17.1 — Blender 5.1+ (verified on 5.3.0)
 
-An original, nondestructive motion-graphics toolkit. Cinema 4D and NeXus are workflow references only; their code and assets are not bundled. This is not a complete MoGraph replacement or an exact Cinema 4D algorithm port.
+An original, nondestructive motion-graphics toolkit built on Geometry Nodes. Cinema 4D and NeXus are workflow references only; their code and assets are not bundled. This is not a complete MoGraph replacement or an exact Cinema 4D algorithm port.
 
-See **README_09.md** for Bend/Twist layers, Fit Boundary and Conform to Shape. See **README_081.md** for the shared Field masks bar, Whole mesh mode and Follow deformer controls. See **README_08.md** for the tabbed interface, DynaCurve changes, source organization and node cleanup. **README_07.md** retains the previous feature recipes; Color / Material Offset is now named Material Transition.
+Includes **Fields & Forces**, **Cloners** (Linear, Radial, Grid, Honeycomb, Curve, Voronoi Fracture), **Deformers** (Bend, Twist, Bulge, Taper, Shear, Conform, Pose Morph, Sticky/Follow Geometry), **Dissolve**, **Clone Dynamics & Simulations**, **DynaCurve**, **Weight Maps**, **Time Offset**, **Scene Stack**, and an X-Particles-style **Particle System** with 19 modifiers and 7 turbulence noise types.
 
 ## Install / upgrade safely
 

@@ -11,8 +11,8 @@ The simulation runs in world space (particles stay behind when the emitter moves
 unless "Move with Emitter" is on.
 """
 import bpy
-from bpy.props import EnumProperty, IntProperty, StringProperty
-from .engine import Graph, new_tree, blend_stack, activate
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
+from .engine import Graph, new_tree, blend_stack, activate, ensure_material_nodes
 
 PARTICLES_VERSION=3
 
@@ -115,8 +115,8 @@ def particle_material(preset):
     mat=next((m for m in bpy.data.materials if m.get(key)),None)
     if mat and mat.get('sf_particle_v')==2:return mat
     if mat is None:mat=bpy.data.materials.new('Studio Fields · '+(preset or 'Particle').title());mat[key]=True
-    mat['sf_particle_v']=2;mat.use_nodes=True
-    bs=mat.node_tree.nodes.get('Principled BSDF')
+    mat['sf_particle_v']=2
+    bs=ensure_material_nodes(mat).nodes.get('Principled BSDF')
     if bs:
         if preset=='BUBBLES':
             bs.inputs['Base Color'].default_value=(.82,.93,1,1);bs.inputs['Roughness'].default_value=.04
@@ -136,14 +136,14 @@ def color_material():
     mat=next((m for m in bpy.data.materials if m.get('sf_particle_color')),None)
     if mat and mat.get('sf_particle_v')==3:return mat
     if mat is None:mat=bpy.data.materials.new('Studio Fields · Particle Color');mat['sf_particle_color']=True
-    mat['sf_particle_v']=3;mat.use_nodes=True
-    nt=mat.node_tree
+    mat['sf_particle_v']=3
+    nt=ensure_material_nodes(mat)
     for n in list(nt.nodes):
         if n.bl_idname not in {'ShaderNodeBsdfPrincipled','ShaderNodeOutputMaterial'}:nt.nodes.remove(n)
     bs=nt.nodes.get('Principled BSDF')
     if bs is None:return mat
     try:mat.surface_render_method='BLENDED'  # soft haze, not grainy dither
-    except Exception:pass
+    except (AttributeError,TypeError,ValueError):pass
     def attr(name,kind,y):
         n=nt.nodes.new('ShaderNodeAttribute');n.attribute_name=name;n.attribute_type=kind;n.location=(-700,y);return n
     cg=attr('sf_color','GEOMETRY',0);ci=attr('sf_color','INSTANCER',-180)
@@ -345,7 +345,15 @@ def turbulence_vector(g,obj,path,e,pos,seconds):
     """A -1..1 flow vector at pos, shaped by the modifier's noise type (noise_types.py)."""
     from .noise_types import flow
     P=lambda name,expr='v':g.scalar(obj,path+'.'+name,expr)
-    return flow(g,noise_kind(e),pos,seconds,P('p_scale','1/max(v,0.001)'),detail=P('p_detail'),speed=P('p_speed'))
+    scale=P('p_scale','1/max(v,0.001)');kind=noise_kind(e)
+    out=flow(g,kind,pos,seconds,scale,detail=P('p_detail'),speed=P('p_speed'))
+    # Fine layers: smaller copies of the same flow, each sampled at its own size so its
+    # curls keep their detail (one noise with more octaves blurs the smallest ones away).
+    for k in range(1,max(1,e.p_layers)):
+        sk=g.math('DIVIDE',scale,g.math('POWER',P('p_layer_size'),float(k)))
+        fk=flow(g,kind,pos,seconds,sk,detail=P('p_detail'),speed=g.math('MULTIPLY',P('p_speed'),1+0.6*k),seed=17.3*k)
+        out=g.vector('ADD',out,g.vector('SCALE',fk,g.math('POWER',P('p_layer_strength'),float(k))))
+    return out
 
 
 def links(obj):
@@ -422,7 +430,7 @@ def build(obj,mod=None,force=False):
         try:
             if tree.get('sf_sig')==signature(obj):
                 s.needs_rebuild=False;return mod
-        except Exception:pass
+        except (AttributeError,ReferenceError,RuntimeError,TypeError):pass
     if tree is None:
         tree=s.group=new_tree('SF Particles · '+obj.name)
         tree.interface.new_socket(name='Geometry',in_out='INPUT',socket_type='NodeSocketGeometry');tree.is_modifier=True
@@ -434,805 +442,1197 @@ def build(obj,mod=None,force=False):
     from . import maintenance
     maintenance.prune(tree);s.needs_rebuild=False;tree.update_tag();obj.update_tag()
     try:tree['sf_sig']=signature(obj)
-    except Exception:pass
+    except (AttributeError,ReferenceError,RuntimeError,TypeError):pass
     return mod
 
 
-def _build(g,obj):
-    s=obj.sf
-    out=g.node('NodeGroupOutput')
-    time=g.node('GeometryNodeInputSceneTime');frame=time.outputs['Frame'];seconds=time.outputs['Seconds']
-    P=lambda name,expr='v':g.scalar(obj,'sf.'+name,expr)
-    world=not s.emit_local
-    space='ORIGINAL' if world else 'RELATIVE'
-    # ---- emitter transform: births go to world space, the output comes back to object space
-    if world:
-        me=g.node('GeometryNodeObjectInfo','Emitter transform',transform_space='ORIGINAL')
-        g.feed(me.inputs['Object'],g.node('GeometryNodeSelfObject').outputs[0])
-        M=me.outputs['Transform']
-        inv=g.node('FunctionNodeInvertMatrix');g.feed(inv.inputs[0],M);Minv=inv.outputs['Matrix']
-        origin=me.outputs['Location']
-    else:
-        M=Minv=None;origin=(0.0,0.0,0.0)
-    cache={}
-    def xform(kind,v,m,label):
-        if m is None:return v
-        key=(kind,g._key(v),id(m))
-        if key in cache:return cache[key]
-        n=g.node(kind,label);g.feed(n.inputs[0],v);g.feed(n.inputs[1],m)
-        cache[key]=n.outputs[0];return n.outputs[0]
-    to_world=lambda v:xform('FunctionNodeTransformPoint',v,M,'To world')
-    to_world_dir=lambda v:xform('FunctionNodeTransformDirection',v,M,'To world (direction)')
-    to_local=lambda v:xform('FunctionNodeTransformPoint',v,Minv,'To emitter space')
-    to_local_dir=lambda v:xform('FunctionNodeTransformDirection',v,Minv,'To emitter space (direction)')
-    def obj_info(o,label,geometry=True):
-        n=g.node('GeometryNodeObjectInfo',label,transform_space=space);n.inputs['Object'].default_value=o;n.inputs['As Instance'].default_value=False
+class _ParticleCtx:
+    """Shared graph-building context for one emitter's simulation tree."""
+
+    def __init__(self, g, obj, sim_in, sim_out):
+        self.g = g
+        self.obj = obj
+        self.s = obj.sf
+        self.world = not self.s.emit_local
+        self.space = 'ORIGINAL' if self.world else 'RELATIVE'
+        time = g.node('GeometryNodeInputSceneTime')
+        self.frame = time.outputs['Frame']
+        self.seconds = time.outputs['Seconds']
+        self.dt = sim_in.outputs['Delta Time']
+        self.prev = sim_in.outputs['Geometry']
+        self._xform_cache = {}
+        self._frames = {}
+
+        if self.world:
+            me = g.node('GeometryNodeObjectInfo', 'Emitter transform', transform_space='ORIGINAL')
+            g.feed(me.inputs['Object'], g.node('GeometryNodeSelfObject').outputs[0])
+            self.M = me.outputs['Transform']
+            inv = g.node('FunctionNodeInvertMatrix')
+            g.feed(inv.inputs[0], self.M)
+            self.Minv = inv.outputs['Matrix']
+            self.origin = me.outputs['Location']
+            sim_out.state_items.new('VECTOR', 'Emitter location')
+            sim_out.state_items.new('INT', 'Emitter seen')
+            sim_out.state_items.new('MATRIX', 'Emitter transform')
+            was = sim_in.outputs['Emitter location']
+            seen = sim_in.outputs['Emitter seen']
+            sw = g.node('GeometryNodeSwitch', 'Last transform', input_type='MATRIX')
+            g.feed(sw.inputs['Switch'], g.math('GREATER_THAN', seen, 0.5))
+            g.feed(sw.inputs['False'], self.M)
+            g.feed(sw.inputs['True'], sim_in.outputs['Emitter transform'])
+            self.M_prev = sw.outputs[0]
+            self.em_vel = g.vector(
+                'SCALE',
+                g.vector('SUBTRACT', self.origin, was),
+                g.math('DIVIDE', g.math('GREATER_THAN', seen, 0.5), g.math('MAXIMUM', self.dt, 1e-6)),
+            )
+        else:
+            self.M = self.Minv = self.M_prev = self.em_vel = None
+            self.origin = (0.0, 0.0, 0.0)
+
+        self.pos = g.node('GeometryNodeInputPosition').outputs[0]
+        self.lpos = self.to_local(self.pos)
+        self.vel = read(g, 'velocity', 'FLOAT_VECTOR')
+        self.pid = read(g, 'sf_id', 'INT')
+        self.inv_mass = g.math('DIVIDE', 1.0, g.math('MAXIMUM', g.math('ADD', read(g, 'sf_mass1'), 1.0), 0.01))
+
+    def P(self, name, expr='v'):
+        return self.g.scalar(self.obj, 'sf.' + name, expr)
+
+    def _xform(self, kind, v, m, label):
+        if m is None:
+            return v
+        key = (kind, self.g._key(v), id(m))
+        if key not in self._xform_cache:
+            n = self.g.node(kind, label)
+            self.g.feed(n.inputs[0], v)
+            self.g.feed(n.inputs[1], m)
+            self._xform_cache[key] = n.outputs[0]
+        return self._xform_cache[key]
+
+    def to_world(self, v):
+        return self._xform('FunctionNodeTransformPoint', v, self.M, 'To world')
+
+    def to_world_dir(self, v):
+        return self._xform('FunctionNodeTransformDirection', v, self.M, 'To world (direction)')
+
+    def to_local(self, v):
+        return self._xform('FunctionNodeTransformPoint', v, self.Minv, 'To emitter space')
+
+    def to_local_dir(self, v):
+        return self._xform('FunctionNodeTransformDirection', v, self.Minv, 'To emitter space (direction)')
+
+    def obj_info(self, o, label, geometry=True):
+        n = self.g.node('GeometryNodeObjectInfo', label, transform_space=self.space)
+        n.inputs['Object'].default_value = o
+        n.inputs['As Instance'].default_value = False
         return n
-    def geometry_of(info):
-        # ORIGINAL space leaves geometry in the object's own space: place it in the world.
-        if not world:return info.outputs['Geometry']
-        tg=g.node('GeometryNodeTransform','To world');g.feed(tg.inputs['Geometry'],info.outputs['Geometry'])
-        tg.inputs['Mode'].default_value='Matrix';g.feed(tg.inputs['Transform'],info.outputs['Transform'])
+
+    def geometry_of(self, info):
+        if not self.world:
+            return info.outputs['Geometry']
+        tg = self.g.node('GeometryNodeTransform', 'To world')
+        self.g.feed(tg.inputs['Geometry'], info.outputs['Geometry'])
+        tg.inputs['Mode'].default_value = 'Matrix'
+        self.g.feed(tg.inputs['Transform'], info.outputs['Transform'])
         return tg.outputs[0]
 
-    sim_in=g.node('GeometryNodeSimulationInput','Particles · previous frame');sim_out=g.node('GeometryNodeSimulationOutput','Particles · next frame')
-    sim_in.pair_with_output(sim_out)
-    # Unique particle IDs: a counter carried from frame to frame. Every birth takes the next number.
-    sim_out.state_items.new('INT','Next ID')
-    sim_in.inputs['Next ID'].default_value=1
-    next_id=sim_in.outputs['Next ID']
-    dt=sim_in.outputs['Delta Time'];prev=sim_in.outputs['Geometry']
-    # Emitter velocity, from where it was last frame (world space only: a local emitter carries its particles).
-    em_vel=None
-    if world:
-        sim_out.state_items.new('VECTOR','Emitter location');sim_out.state_items.new('INT','Emitter seen');sim_out.state_items.new('MATRIX','Emitter transform')
-        was=sim_in.outputs['Emitter location'];seen=sim_in.outputs['Emitter seen']
-        # Last frame's whole transform (this frame's on the first frame, so nothing jumps).
-        sw=g.node('GeometryNodeSwitch','Last transform',input_type='MATRIX');g.feed(sw.inputs['Switch'],g.math('GREATER_THAN',seen,0.5))
-        g.feed(sw.inputs['False'],M);g.feed(sw.inputs['True'],sim_in.outputs['Emitter transform']);M_prev=sw.outputs[0]
-        em_vel=g.vector('SCALE',g.vector('SUBTRACT',origin,was),g.math('DIVIDE',g.math('GREATER_THAN',seen,0.5),g.math('MAXIMUM',dt,1e-6)))
-    pos=g.node('GeometryNodeInputPosition').outputs[0]
-    lpos=to_local(pos)
-    vel=read(g,'velocity','FLOAT_VECTOR');pid=read(g,'sf_id','INT')
-    mods=links(obj)
-    frames={}
-    def frame_of(m):
-        if m.name_full not in frames:frames[m.name_full]=obj_info(m,'Modifier · '+m.name)
-        return frames[m.name_full]
-    def axis_of(m,z):
-        n=g.node('FunctionNodeTransformDirection','Modifier axis');n.inputs['Direction'].default_value=(0.0,0.0,z)
-        g.feed(n.inputs['Transform'],frame_of(m).outputs['Transform']);return g.vector('NORMALIZE',n.outputs[0])
-    def weight(m,i,position):
-        w_=g.math('MULTIPLY',blend_stack(g,m,0,position),g.scalar(obj,f'sf.effects[{i}].enabled'))
-        grp=m.sf.effects[0].p_group if m.sf.effects else 'ALL'
-        if grp!='ALL':
-            inb=g.math('GREATER_THAN',read(g,'sf_group'),0.5)
-            w_=g.math('MULTIPLY',w_,inb if grp=='B' else g.math('SUBTRACT',1.0,inb))
+    def frame_of(self, m):
+        if m.name_full not in self._frames:
+            self._frames[m.name_full] = self.obj_info(m, 'Modifier · ' + m.name)
+        return self._frames[m.name_full]
+
+    def axis_of(self, m, z):
+        n = self.g.node('FunctionNodeTransformDirection', 'Modifier axis')
+        n.inputs['Direction'].default_value = (0.0, 0.0, z)
+        self.g.feed(n.inputs['Transform'], self.frame_of(m).outputs['Transform'])
+        return self.g.vector('NORMALIZE', n.outputs[0])
+
+    def weight(self, m, i, position):
+        g = self.g
+        w_ = g.math('MULTIPLY', blend_stack(g, m, 0, position), g.scalar(self.obj, f'sf.effects[{i}].enabled'))
+        grp = m.sf.effects[0].p_group if m.sf.effects else 'ALL'
+        if grp != 'ALL':
+            inb = g.math('GREATER_THAN', read(g, 'sf_group'), 0.5)
+            w_ = g.math('MULTIPLY', w_, inb if grp == 'B' else g.math('SUBTRACT', 1.0, inb))
         return w_
 
-    # ---- velocity: global extras, then every motion modifier, top to bottom -------------
-    v=vel
-    clear_on=g.math('MULTIPLY',g.math('GREATER_THAN',P('emit_clear_frame'),0.5),g.math('GREATER_THAN',frame,g.math('SUBTRACT',P('emit_clear_frame'),0.5)))
-    v=g.vector('ADD',v,g.vector('SCALE',combine(g,0.0,0.0,g.math('MULTIPLY',clear_on,P('emit_clear_strength'))),dt))
-    inv_mass=g.math('DIVIDE',1.0,g.math('MAXIMUM',g.math('ADD',read(g,'sf_mass1'),1.0),0.01))
-    if s.emit_forces:
-        from . import forces
-        f=forces.force_vector(g,obj,lpos,to_local_dir(vel),seconds)
-        if f is not None:v=g.vector('ADD',v,g.vector('SCALE',to_world_dir(f),g.math('MULTIPLY',dt,inv_mass)))
-    freeze=None;kills=[];collide=[];spin=None;sticky=[];starts=[];held=None;spawns=[];pre_store=[]
-    for i,layer,m,e in mods:
-        t=e.pmod;path='sf.effects[0]'
-        Q=lambda name,expr='v',m=m:g.scalar(m,'sf.effects[0].'+name,expr)
-        if t in LOOK_ONLY:continue
-        w=weight(m,i,lpos)
-        if e.p_over!='NONE':
-            # Strength over life or speed: blend Start to End across the particle's life or speed range.
-            if e.p_over=='LIFE':ot=g.math('DIVIDE',read(g,'sf_age'),g.math('MAXIMUM',read(g,'sf_life'),1e-4))
-            else:ot=g.math('DIVIDE',g.vector('LENGTH',read(g,'velocity','FLOAT_VECTOR')),Q('p_over_speed'))
-            w=g.math('MULTIPLY',w,mix(g,Q('p_over_start'),Q('p_over_end'),g.clamp(ot)))
-        if t in {'WIND','TURBULENCE','DRAG','VORTEX','ATTRACT'}:w=g.math('MULTIPLY',w,inv_mass)
-        wdt=g.math('MULTIPLY',w,dt)
-        if t=='GRAVITY':
-            # The modifier object's arrow (-Z) is the direction: rotate the object to aim it.
-            v=g.vector('ADD',v,g.vector('SCALE',axis_of(m,-1.0),g.math('MULTIPLY',Q('p_amount'),wdt)))
-        elif t=='WIND':
-            target=g.vector('SCALE',axis_of(m,-1.0),Q('p_amount'))
-            v=vmix(g,v,target,g.clamp(g.math('MULTIPLY',Q('p_rate'),wdt)))
-        elif t=='TURBULENCE':
-            inv=g.node('FunctionNodeInvertMatrix');g.feed(inv.inputs[0],frame_of(m).outputs['Transform'])
-            mp=g.node('FunctionNodeTransformPoint','Into turbulence space');g.feed(mp.inputs[0],pos);g.feed(mp.inputs[1],inv.outputs['Matrix'])
-            flow=g.vector('SCALE',turbulence_vector(g,m,path,e,mp.outputs[0],seconds),Q('p_amount'))
-            if e.p_turb_mode=='FLOW':v=vmix(g,v,flow,g.clamp(g.math('MULTIPLY',Q('p_rate'),wdt)))
-            else:v=g.vector('ADD',v,g.vector('SCALE',flow,wdt))
-        elif t=='DRAG':
-            # exp(-k t): the same slow-down per second at any frame rate.
-            v=g.vector('SCALE',v,g.math('EXPONENT',g.math('MULTIPLY',g.math('MULTIPLY',Q('p_amount'),wdt),-1.0)))
-        elif t=='LIMIT':
-            sp=g.vector('LENGTH',v)
-            want=g.math('MINIMUM',g.math('MAXIMUM',sp,Q('p_min')),Q('p_amount'))
-            v=g.vector('SCALE',v,mix(g,1.0,g.math('DIVIDE',want,g.math('MAXIMUM',sp,1e-5)),w))
-        elif t in {'VORTEX','ATTRACT'}:
-            c=frame_of(m).outputs['Location'];axis=axis_of(m,1.0)
-            r=g.vector('SUBTRACT',pos,c)
-            if t=='ATTRACT':
-                acc=g.vector('SCALE',g.vector('NORMALIZE',r),g.math('MULTIPLY',Q('p_amount'),-1.0))
-            else:
-                ax=g.vector('NORMALIZE',axis)
-                rp=g.vector('SUBTRACT',r,g.vector('SCALE',ax,g.vector('DOT_PRODUCT',r,ax)))
-                tangent=g.vector('NORMALIZE',g.vector('CROSS_PRODUCT',ax,rp))
-                acc=g.vector('ADD',g.vector('ADD',g.vector('SCALE',tangent,Q('p_amount')),g.vector('SCALE',g.vector('NORMALIZE',rp),g.math('MULTIPLY',Q('p_pull'),-1.0))),g.vector('SCALE',ax,Q('p_lift')))
-            v=g.vector('ADD',v,g.vector('SCALE',acc,wdt))
-        elif t=='CURVE':
-            if e.p_object is None:continue
-            info=obj_info(e.p_object,'Follow curve')
-            fac_cap=g.node('GeometryNodeCaptureAttribute','Curve factor',domain='POINT');fac_cap.capture_items.new('FLOAT','Factor')
-            g.feed(fac_cap.inputs['Geometry'],geometry_of(info));g.feed(fac_cap.inputs['Factor'],g.node('GeometryNodeSplineParameter').outputs['Factor'])
-            cp=g.node('GeometryNodeCurveToPoints','Curve samples',mode='COUNT');g.feed(cp.inputs['Curve'],fac_cap.outputs['Geometry']);g.feed(cp.inputs['Count'],Q('p_resolution'))
-            pts=cp.outputs['Points']
-            near_i=g.node('GeometryNodeSampleNearest','Nearest on curve',domain='POINT');g.feed(near_i.inputs['Geometry'],pts);g.feed(near_i.inputs['Sample Position'],pos)
-            idx=near_i.outputs['Index']
-            near=sample_index(g,pts,g.node('GeometryNodeInputPosition').outputs[0],idx)
-            tan=g.vector('NORMALIZE',sample_index(g,pts,cp.outputs['Tangent'],idx))
-            fac=sample_index(g,pts,fac_cap.outputs['Factor'],idx,'FLOAT')
-            to=g.vector('SUBTRACT',near,pos);dist=g.vector('LENGTH',to)
-            outside=g.math('MAXIMUM',g.math('SUBTRACT',dist,Q('p_radius')),0.0)
-            pull=g.vector('SCALE',g.vector('NORMALIZE',to),g.math('MULTIPLY',outside,Q('p_pull')))
-            desired=g.vector('ADD',g.vector('SCALE',tan,Q('p_amount')),pull)
-            # Spiral: a push around the curve, at right angles to both the curve and the way out to the particle.
-            # On the curve itself there is no 'out': a small fixed offset per particle starts the swirl.
-            out_dir=g.vector('NORMALIZE',g.vector('ADD',g.vector('SCALE',to,-1.0),g.vector('SCALE',unit_random(g,7.0,pid,93),0.01)))
-            desired=g.vector('ADD',desired,g.vector('SCALE',g.vector('NORMALIZE',g.vector('CROSS_PRODUCT',tan,out_dir)),Q('p_spiral')))
-            if e.p_release or e.p_release_chance>0:
-                # Released particles are let go for good: this modifier stops acting on them.
-                rel='sf_rel%d'%i
-                go=g.math('LESS_THAN',rand(g,'FLOAT',0.0,1.0,g.math('ADD',frame,i*211.0),pid,'Release chance'),g.math('MULTIPLY',Q('p_release_chance'),dt))
-                if e.p_release:go=g.math('MAXIMUM',go,g.math('MULTIPLY',g.math('GREATER_THAN',fac,0.995),g.math('LESS_THAN',dist,g.math('ADD',Q('p_radius'),0.1))))
-                pre_store.append((rel,g.math('MAXIMUM',read(g,rel),g.math('MULTIPLY',go,g.math('GREATER_THAN',w,0.001)))))
-                wdt=g.math('MULTIPLY',wdt,g.math('SUBTRACT',1.0,read(g,rel)))
-            v=vmix(g,v,desired,g.clamp(g.math('MULTIPLY',Q('p_rate'),wdt)))
-            end=g.math('MULTIPLY',g.math('MULTIPLY',Q('p_kill_end'),g.math('GREATER_THAN',fac,0.995)),g.math('LESS_THAN',dist,g.math('ADD',Q('p_radius'),0.05)))
-            kills.append(g.math('MULTIPLY',end,g.math('GREATER_THAN',w,0.001)))
-        elif t=='FOLLOW':
-            if e.p_object is None or e.p_object.type!='MESH':continue
-            cgeo=geometry_of(obj_info(e.p_object,'Follow geometry'))
-            if e.p_follow_mode=='FORM':
-                # Spots spread evenly over the surface (fixed seed: the same spots every frame, and they
-                # move with the mesh). Each particle keeps one spot, picked from its ID.
-                tri=g.node('GeometryNodeTriangulate');g.feed(tri.inputs[0],cgeo)
-                area=g.node('GeometryNodeAttributeStatistic','Surface area',data_type='FLOAT',domain='FACE')
-                g.feed(area.inputs['Geometry'],tri.outputs[0]);g.feed(area.inputs['Attribute'],g.node('GeometryNodeInputMeshFaceArea').outputs[0])
-                dist=g.node('GeometryNodeDistributePointsOnFaces','Surface spots',distribute_method='RANDOM')
-                g.feed(dist.inputs['Mesh'],tri.outputs[0]);g.feed(dist.inputs['Density'],g.math('DIVIDE',Q('p_resolution'),g.math('MAXIMUM',area.outputs['Sum'],1e-6)))
-                dist.inputs['Seed'].default_value=i*31+7
-                spots=dist.outputs['Points']
-                size=g.node('GeometryNodeAttributeDomainSize','Spot count',component='POINTCLOUD');g.feed(size.inputs[0],spots)
-                pick=rand(g,'INT',0,g.math('SUBTRACT',size.outputs['Point Count'],1),i*53+11,pid,'Spot')
-                spot=sample_index(g,spots,g.node('GeometryNodeInputPosition').outputs[0],pick)
-                snorm=sample_index(g,spots,dist.outputs['Normal'],pick)
-                target=g.vector('ADD',spot,g.vector('SCALE',snorm,Q('p_height')))
-                if e.p_tex_color is not None:
-                    # Colour from the image at the spot's UV (carried onto the spots by Distribute).
-                    uv=sample_index(g,spots,read(g,e.p_tex_uv or 'UVMap','FLOAT_VECTOR'),pick)
-                    tx=g.node('GeometryNodeImageTexture','Form colour');tx.inputs['Image'].default_value=e.p_tex_color;g.feed(tx.inputs['Vector'],uv)
-                    pre_store.append(('sf_color',tx.outputs['Color'],'FLOAT_COLOR',g.math('GREATER_THAN',w,0.001)))
-                to=g.vector('SUBTRACT',target,pos)
-                # Arrive: speed proportional to the distance left, so particles ease in and settle.
-                desired=g.vector('SCALE',to,Q('p_amount'))
-                if e.p_form_start=='OBJECT':
-                    # Travel over the surface, not through the mesh: also pull toward the nearest surface point.
-                    px=g.node('GeometryNodeProximity','Nearest surface (form)',target_element='FACES')
-                    g.feed(px.inputs['Geometry'],tri.outputs[0]);g.feed(px.inputs['Sample Position'],pos)
-                    desired=g.vector('ADD',desired,g.vector('SCALE',g.vector('SUBTRACT',px.outputs['Position'],pos),g.math('MULTIPLY',Q('p_amount'),3.0)))
-                reach=g.math('MAXIMUM',g.math('LESS_THAN',Q('p_radius'),1e-6),g.math('LESS_THAN',g.vector('LENGTH',to),Q('p_radius')))
-                v=vmix(g,v,desired,g.clamp(g.math('MULTIPLY',g.math('MULTIPLY',Q('p_rate'),wdt),reach)))
-                if e.p_hold:
-                    arrived=g.math('MULTIPLY',g.math('LESS_THAN',g.vector('LENGTH',to),g.math('MAXIMUM',g.math('MULTIPLY',read(g,'sf_size'),2.0),0.02)),g.math('GREATER_THAN',w,0.001))
-                    held=arrived if held is None else g.math('MAXIMUM',held,arrived)
-                # Newborns jump to a random point around their own spot (spherical cloud, denser near the spot).
-                off=g.vector('SCALE',unit_random(g,i*71.0,pid,5),g.math('MULTIPLY',Q('p_scatter'),rand(g,'FLOAT',0.0,1.0,i*71+9,pid,'Scatter radius')))
-                if e.p_form_start=='OBJECT':
-                    # Born at another random spot on the mesh, then flow to its own.
-                    other=rand(g,'INT',0,g.math('SUBTRACT',size.outputs['Point Count'],1),i*53+29,pid,'Birth spot')
-                    starts.append((g.vector('ADD',sample_index(g,spots,g.node('GeometryNodeInputPosition').outputs[0],other),off),g.math('GREATER_THAN',w,0.001)))
-                else:
-                    starts.append((g.vector('ADD',target,off),g.math('MULTIPLY',g.math('GREATER_THAN',Q('p_scatter'),1e-6),g.math('GREATER_THAN',w,0.001))))
-                continue
-            prox=g.node('GeometryNodeProximity','Nearest surface (follow)',target_element='FACES')
-            g.feed(prox.inputs['Geometry'],cgeo);g.feed(prox.inputs['Sample Position'],pos)
-            ns=g.node('GeometryNodeSampleNearestSurface','Surface normal (follow)',data_type='FLOAT_VECTOR')
-            g.feed(ns.inputs['Mesh'],cgeo);g.feed(sock(ns,'Value','VECTOR'),g.node('GeometryNodeInputNormal').outputs[0]);g.feed(ns.inputs['Sample Position'],pos)
-            n=g.vector('NORMALIZE',sock(ns,'Value','VECTOR',out=True))
-            target=g.vector('ADD',prox.outputs['Position'],g.vector('SCALE',n,Q('p_height')))
-            to=g.vector('SUBTRACT',target,pos)
-            # Keep the speed along the surface, swap the part across it for a pull onto the surface.
-            vt=g.vector('SUBTRACT',v,g.vector('SCALE',n,g.vector('DOT_PRODUCT',v,n)))
-            desired=g.vector('ADD',vt,g.vector('SCALE',to,Q('p_amount')))
-            reach=g.math('MAXIMUM',g.math('LESS_THAN',Q('p_radius'),1e-6),g.math('LESS_THAN',prox.outputs['Distance'],Q('p_radius')))
-            v=vmix(g,v,desired,g.clamp(g.math('MULTIPLY',g.math('MULTIPLY',Q('p_rate'),wdt),reach)))
-        elif t in {'SEPARATE','FLOCK'}:
-            # Nearest other particle: push away when closer than the radius (strongest when touching).
-            near=g.node('GeometryNodeIndexOfNearest','Nearest particle');g.feed(near.inputs['Position'],pos)
-            at=g.node('GeometryNodeFieldAtIndex','Neighbour position',data_type='FLOAT_VECTOR',domain='POINT')
-            g.feed(at.inputs['Value'],g.node('GeometryNodeInputPosition').outputs[0]);g.feed(at.inputs['Index'],near.outputs['Index'])
-            away=g.vector('SUBTRACT',pos,at.outputs[0]);gap=g.vector('LENGTH',away)
-            rad=Q('p_radius','max(v,0.0001)') if t=='SEPARATE' else g.math('MULTIPLY',Q('p_radius','max(v,0.0001)'),0.3)
-            close=g.math('MULTIPLY',g.math('MAXIMUM',g.math('SUBTRACT',1.0,g.math('DIVIDE',gap,rad)),0.0),near.outputs['Has Neighbor'])
-            push=g.vector('SCALE',g.vector('NORMALIZE',away),g.math('MULTIPLY',close,Q('p_amount' if t=='SEPARATE' else 'p_pull')))
-            v=g.vector('ADD',v,g.vector('SCALE',push,g.math('MULTIPLY',wdt,inv_mass)))
-            if t=='FLOCK':
-                # Neighbourhood = particles in the same cell of a grid sized by Radius: their average
-                # position (cohesion) and velocity (alignment), from Accumulate Field per cell.
-                cell=g.vector('FLOOR',g.vector('SCALE',pos,g.math('DIVIDE',1.0,Q('p_radius','max(v,0.0001)'))))
-                cx_=g.node('ShaderNodeSeparateXYZ');g.feed(cx_.inputs[0],cell)
-                wrap=lambda c:g.math('FLOORED_MODULO',c,256.0)
-                cid=g.math('ADD',wrap(cx_.outputs[0]),g.math('ADD',g.math('MULTIPLY',wrap(cx_.outputs[1]),256.0),g.math('MULTIPLY',wrap(cx_.outputs[2]),65536.0)))
-                cid_i=g.node('FunctionNodeFloatToInt',rounding_mode='ROUND');g.feed(cid_i.inputs[0],cid)
-                def total(val,kind):
-                    n=g.node('GeometryNodeAccumulateField','Flock '+kind,data_type=kind,domain='POINT');g.feed(n.inputs['Value'],val);g.feed(n.inputs['Group ID'],cid_i.outputs[0]);return n.outputs['Total']
-                k=g.math('MAXIMUM',total(1.0,'FLOAT'),1.0)
-                centre=g.vector('SCALE',total(pos,'FLOAT_VECTOR'),g.math('DIVIDE',1.0,k))
-                avg_v=g.vector('SCALE',total(vel,'FLOAT_VECTOR'),g.math('DIVIDE',1.0,k))
-                v=g.vector('ADD',v,g.vector('SCALE',g.vector('SUBTRACT',centre,pos),g.math('MULTIPLY',Q('p_amount'),wdt)))
-                v=vmix(g,v,avg_v,g.clamp(g.math('MULTIPLY',Q('p_rate'),wdt)))
-        elif t=='STICKY':sticky.append((i,e,w,m))
-        elif t=='SPAWN':spawns.append((i,e,w,m))
-        elif t=='FREEZE':
-            keep=g.math('SUBTRACT',1.0,g.clamp(w))
-            freeze=keep if freeze is None else g.math('MULTIPLY',freeze,keep)
-        elif t=='COLLIDE':collide.append((i,e,w,m))
-        elif t=='KILL':
-            if e.p_kill_mode=='SLOW':
-                kills.append(g.math('MULTIPLY',g.math('LESS_THAN',g.vector('LENGTH',vel),Q('p_min')),g.math('GREATER_THAN',w,0.001)))
-            else:
-                chance=rand(g,'FLOAT',0.0,1.0,g.math('ADD',frame,i*131.0),pid,'Kill chance')
-                kills.append(g.math('LESS_THAN',chance,g.math('MULTIPLY',Q('p_amount'),wdt)))
-        elif t=='SPIN' and e.p_spin_mode=='SPIN':
-            axis=unit_random(g,i*17.0,pid,3)
-            rate=g.math('MULTIPLY',g.math('MULTIPLY',Q('p_amount'),6.2831853),mix(g,1.0,rand(g,'FLOAT',0.0,2.0,i*17.0+9,pid),Q('p_random')))
-            step=g.vector('SCALE',axis,g.math('MULTIPLY',rate,wdt))
-            spin=step if spin is None else g.vector('ADD',spin,step)
-    if freeze is not None:v=g.vector('SCALE',v,freeze)
-    if sticky:v=g.vector('SCALE',v,g.math('SUBTRACT',1.0,read(g,'sf_stuck')))
-    for item in pre_store:
-        if len(item)==2:prev=store(g,prev,item[0],item[1])
-        else:
-            name,val,kind,sel=item
-            n=g.node('GeometryNodeStoreNamedAttribute',name,data_type=kind,domain='POINT');g.feed(n.inputs['Geometry'],prev);n.inputs['Name'].default_value=name
-            g.feed(n.inputs['Selection'],sel);g.feed(n.inputs['Value'],val);prev=n.outputs[0]
-    state=store(g,prev,'velocity',v,'FLOAT_VECTOR')
-    if held is not None:state=store(g,state,'sf_hold',g.math('MAXIMUM',read(g,'sf_hold'),held))
-    setp=g.node('GeometryNodeSetPosition','Integrate');g.feed(setp.inputs['Geometry'],state)
-    g.feed(setp.inputs['Offset'],g.vector('SCALE',read(g,'velocity','FLOAT_VECTOR'),dt));state=setp.outputs[0]
-    if spin is not None:state=store(g,state,'sf_spin',g.vector('ADD',read(g,'sf_spin','FLOAT_VECTOR'),spin),'FLOAT_VECTOR')
-    # ---- contact: collisions after moving ----------------------------------------------
-    if collide:
-        state=store(g,state,'sf_hit',0.0)
-        # Where each particle was before this frame's move: the path and side for collisions.
-        state=store(g,state,'sf_prev',g.vector('SUBTRACT',g.node('GeometryNodeInputPosition').outputs[0],g.vector('SCALE',read(g,'velocity','FLOAT_VECTOR'),dt)),'FLOAT_VECTOR')
-    for i,e,w,m in collide:
-        Q=lambda name,expr='v',m=m:g.scalar(m,'sf.effects[0].'+name,expr)
-        on=g.math('GREATER_THAN',w,0.001)
-        def bounce(cv,n,i=i,Q=Q):
-            """Mirror the part of cv going into the surface (bounce), slow the part along it (friction), then roughen."""
-            vn=g.vector('DOT_PRODUCT',cv,n);vt=g.vector('SUBTRACT',cv,g.vector('SCALE',n,vn))
-            out=g.vector('SUBTRACT',g.vector('SCALE',vt,g.math('SUBTRACT',1.0,Q('p_friction'))),g.vector('SCALE',n,g.math('MULTIPLY',vn,Q('p_bounce'))))
-            rough=g.vector('SCALE',unit_random(g,g.math('ADD',frame,i*97.0),pid,71),g.math('MULTIPLY',g.vector('LENGTH',out),Q('p_bounce_scatter')))
-            out=g.vector('ADD',out,rough)
-            # Never scatter back into the surface.
-            out=g.vector('SUBTRACT',out,g.vector('SCALE',n,g.math('MINIMUM',g.vector('DOT_PRODUCT',out,n),0.0)))
-            return out,vn
-        radius=read(g,'sf_size')
-        mode=e.p_collide_mode
-        if mode in {'OBJECT','COLLECTION'}:
-            if mode=='OBJECT':
-                if e.p_object is None or e.p_object.type!='MESH':continue
-                cgeo=geometry_of(obj_info(e.p_object,'Collider'))
-            else:
-                if e.p_collection is None:continue
-                ci=g.node('GeometryNodeCollectionInfo','Collider collection',transform_space=space);ci.inputs['Collection'].default_value=e.p_collection
-                ci.inputs['Separate Children'].default_value=False;ci.inputs['Reset Children'].default_value=False
-                rl=g.node('GeometryNodeRealizeInstances');g.feed(rl.inputs[0],ci.outputs[0]);cgeo=rl.outputs[0]
-            side=e.p_collide_side
-            # 1) Catch particles that crossed the surface during the frame: a ray along this frame's path.
-            p=g.node('GeometryNodeInputPosition').outputs[0];cv=read(g,'velocity','FLOAT_VECTOR')
-            was=read(g,'sf_prev','FLOAT_VECTOR');step=g.vector('SUBTRACT',p,was)
-            ray=g.node('GeometryNodeRaycast','Path through collider',data_type='FLOAT')
-            g.feed(ray.inputs['Target Geometry'],cgeo);g.feed(ray.inputs['Source Position'],was)
-            g.feed(ray.inputs['Ray Direction'],g.vector('NORMALIZE',step));g.feed(ray.inputs['Ray Length'],g.math('ADD',g.vector('LENGTH',step),radius))
-            hn=g.vector('NORMALIZE',ray.outputs['Hit Normal']);facing=g.vector('DOT_PRODUCT',cv,hn)
-            if side=='OUTSIDE':nr=hn;ok=g.math('LESS_THAN',facing,0.0)
-            elif side=='INSIDE':nr=g.vector('SCALE',hn,-1.0);ok=g.math('GREATER_THAN',facing,0.0)
-            else:nr=g.vector('SCALE',hn,g.math('MULTIPLY',g.math('SIGN',facing),-1.0));ok=1.0
-            crossed=g.math('MULTIPLY',g.math('MULTIPLY',ray.outputs['Is Hit'],ok),on)
-            bv,_=bounce(cv,nr)
-            sel=g.math('GREATER_THAN',crossed,0.5)
-            state=store(g,state,'sf_hit',g.math('MAXIMUM',read(g,'sf_hit'),crossed))
-            sp=g.node('GeometryNodeSetPosition','Back to the surface');g.feed(sp.inputs['Geometry'],state);g.feed(sp.inputs['Selection'],sel)
-            g.feed(sp.inputs['Position'],g.vector('ADD',ray.outputs['Hit Position'],g.vector('SCALE',nr,radius)));state=sp.outputs[0]
-            state=store(g,state,'velocity',vmix(g,cv,bv,crossed),'FLOAT_VECTOR')
-            # 2) Resting contact: push out of the near side, on the chosen side.
-            p=g.node('GeometryNodeInputPosition').outputs[0];cv=read(g,'velocity','FLOAT_VECTOR')
-            prox=g.node('GeometryNodeProximity','Nearest surface',target_element='FACES')
-            g.feed(prox.inputs['Geometry'],cgeo);g.feed(prox.inputs['Sample Position'],p)
-            ns=g.node('GeometryNodeSampleNearestSurface','Surface normal',data_type='FLOAT_VECTOR')
-            g.feed(ns.inputs['Mesh'],cgeo);g.feed(sock(ns,'Value','VECTOR'),g.node('GeometryNodeInputNormal').outputs[0]);g.feed(ns.inputs['Sample Position'],p)
-            n=g.vector('NORMALIZE',sock(ns,'Value','VECTOR',out=True));base=prox.outputs['Position']
-            if side=='INSIDE':n=g.vector('SCALE',n,-1.0)
-            elif side=='ANY':
-                # The side it came from: where it was before this frame's move.
-                prev_side=g.vector('DOT_PRODUCT',g.vector('SUBTRACT',read(g,'sf_prev','FLOAT_VECTOR'),base),n)
-                n=g.vector('SCALE',n,g.math('SIGN',g.math('ADD',prev_side,1e-6)))
-            near=g.math('LESS_THAN',prox.outputs['Distance'],g.math('ADD',g.math('ADD',radius,g.math('MULTIPLY',g.vector('LENGTH',cv),g.math('MULTIPLY',dt,2.0))),0.02))
-        else:
-            # The floor is the modifier object's own plane: move and tilt the object.
-            p=g.node('GeometryNodeInputPosition').outputs[0];cv=read(g,'velocity','FLOAT_VECTOR')
-            n=axis_of(m,1.0);base=frame_of(m).outputs['Location'];near=1.0
-        sd=g.math('SUBTRACT',g.vector('DOT_PRODUCT',g.vector('SUBTRACT',p,base),n),radius)
-        hit=g.math('MULTIPLY',g.math('MULTIPLY',g.math('LESS_THAN',sd,0.0),near),on)
-        bounced,vn=bounce(cv,n)
-        incoming=g.math('MULTIPLY',hit,g.math('LESS_THAN',vn,0.0))
-        state=store(g,state,'sf_hit',g.math('MAXIMUM',read(g,'sf_hit'),incoming))
-        state=store(g,state,'velocity',vmix(g,cv,bounced,incoming),'FLOAT_VECTOR')
-        push=g.node('GeometryNodeSetPosition','Push out of '+('floor' if mode=='FLOOR' else 'collider'))
-        g.feed(push.inputs['Geometry'],state);g.feed(push.inputs['Offset'],g.vector('SCALE',n,g.math('MULTIPLY',g.math('MULTIPLY',sd,-1.0),hit)));state=push.outputs[0]
-    for i,e,w,m in sticky:
-        if e.p_object is None or e.p_object.type!='MESH':continue
-        Q=lambda name,expr='v',m=m:g.scalar(m,'sf.effects[0].'+name,expr)
-        info=obj_info(e.p_object,'Sticky surface');cgeo=geometry_of(info)
-        # Directions follow the mesh object's transform (identity when it is already baked into the geometry).
-        T=info.outputs['Transform'] if world else None
-        def rot(vec,inverse=False,T=T):
-            if T is None:return vec
-            mat=T
-            if inverse:iv=g.node('FunctionNodeInvertMatrix');g.feed(iv.inputs[0],T);mat=iv.outputs['Matrix']
-            n=g.node('FunctionNodeTransformDirection','Sticky '+('into mesh' if inverse else 'out of mesh'));g.feed(n.inputs[0],vec);g.feed(n.inputs[1],mat);return n.outputs[0]
-        def face_centre(index):
-            n=g.node('GeometryNodeSampleIndex','Stuck face centre',data_type='FLOAT_VECTOR',domain='FACE')
-            g.feed(n.inputs['Geometry'],cgeo);g.feed(sock(n,'Value','VECTOR'),g.node('GeometryNodeInputPosition').outputs[0]);g.feed(n.inputs['Index'],index)
-            return sock(n,'Value','VECTOR',out=True)
-        p=g.node('GeometryNodeInputPosition').outputs[0];cv=read(g,'velocity','FLOAT_VECTOR');stuck=read(g,'sf_stuck')
-        prox=g.node('GeometryNodeProximity','Nearest surface (sticky)',target_element='FACES')
-        g.feed(prox.inputs['Geometry'],cgeo);g.feed(prox.inputs['Sample Position'],p)
-        nf=g.node('GeometryNodeSampleNearest','Nearest face',domain='FACE');g.feed(nf.inputs['Geometry'],cgeo);g.feed(nf.inputs['Sample Position'],p)
-        reach=g.math('ADD',g.math('ADD',read(g,'sf_size'),Q('p_height')),g.math('MULTIPLY',g.vector('LENGTH',cv),dt))
-        touch=g.math('MULTIPLY',g.math('LESS_THAN',prox.outputs['Distance'],reach),g.math('GREATER_THAN',w,0.001))
-        lucky=g.math('LESS_THAN',rand(g,'FLOAT',0.0,1.0,i*313.0+5,pid,'Stick chance'),Q('p_amount'))
-        new=g.math('MULTIPLY',g.math('MULTIPLY',touch,lucky),g.math('LESS_THAN',stuck,0.5))
-        face=mix(g,read(g,'sf_stick_face'),nf.outputs['Index'],new)
-        state=store(g,state,'sf_stick_face',face,'INT')
-        # Offset from the face centre, kept in the mesh's own orientation so it turns with the mesh.
-        off=rot(g.vector('SUBTRACT',prox.outputs['Position'],face_centre(read(g,'sf_stick_face','INT'))),inverse=True)
-        state=store(g,state,'sf_stick_off',vmix(g,read(g,'sf_stick_off','FLOAT_VECTOR'),off,new),'FLOAT_VECTOR')
-        release=g.math('LESS_THAN',rand(g,'FLOAT',0.0,1.0,g.math('ADD',frame,i*977.0),pid,'Release chance'),g.math('MULTIPLY',Q('p_min'),dt))
-        now=g.math('MULTIPLY',g.math('MAXIMUM',stuck,new),g.math('SUBTRACT',1.0,release))
-        state=store(g,state,'sf_stuck',now)
-        ride=g.vector('ADD',face_centre(read(g,'sf_stick_face','INT')),rot(read(g,'sf_stick_off','FLOAT_VECTOR')))
-        sp=g.node('GeometryNodeSetPosition','Ride the mesh');g.feed(sp.inputs['Geometry'],state);g.feed(sp.inputs['Selection'],g.math('GREATER_THAN',read(g,'sf_stuck'),0.5))
-        g.feed(sp.inputs['Position'],ride);state=sp.outputs[0]
-        state=store(g,state,'velocity',g.vector('SCALE',read(g,'velocity','FLOAT_VECTOR'),g.math('SUBTRACT',1.0,read(g,'sf_stuck'))),'FLOAT_VECTOR')
-    state=store(g,state,'sf_age',g.math('ADD',read(g,'sf_age'),g.math('MULTIPLY',dt,g.math('SUBTRACT',1.0,read(g,'sf_hold')))))
-    dead=g.math('GREATER_THAN',read(g,'sf_age'),read(g,'sf_life'))
-    cam=(s.emit_cam_object or bpy.context.scene.camera) if s.emit_cam_kill else None
-    if cam is not None and cam.type=='CAMERA':
-        # Outside camera: into the camera's space (it looks down -Z), then compare x/depth and
-        # y/depth with the half-frame tangents. The wider side of the render uses the lens angle.
-        ci=obj_info(cam,'Kill camera',geometry=False)
-        ivc=g.node('FunctionNodeInvertMatrix');g.feed(ivc.inputs[0],ci.outputs['Transform'])
-        cp=g.node('FunctionNodeTransformPoint','Into camera');g.feed(cp.inputs[0],g.node('GeometryNodeInputPosition').outputs[0]);g.feed(cp.inputs[1],ivc.outputs['Matrix'])
-        sx=g.node('ShaderNodeSeparateXYZ');g.feed(sx.inputs[0],cp.outputs[0])
-        depth=g.math('MULTIPLY',sx.outputs[2],-1.0)
-        scn=bpy.context.scene
-        rx=g.scalar(scn,'render.resolution_x');ry=g.scalar(scn,'render.resolution_y')
-        big=g.math('MAXIMUM',rx,ry)
-        # Camera type read live (Perspective 0, Orthographic 1), so switching it needs no rebuild.
-        ortho=g.math('COMPARE',g.scalar(cam,'data.type'),1.0)
-        th=mix(g,g.math('TANGENT',g.math('MULTIPLY',g.scalar(cam,'data.angle'),0.5)),g.math('MULTIPLY',g.scalar(cam,'data.ortho_scale'),0.5),ortho)
-        grow=g.math('ADD',1.0,P('emit_cam_margin'))
-        tx=g.math('MULTIPLY',g.math('MULTIPLY',th,g.math('DIVIDE',rx,big)),grow)
-        ty=g.math('MULTIPLY',g.math('MULTIPLY',th,g.math('DIVIDE',ry,big)),grow)
-        # Orthographic: the frame is the same size at every depth.
-        d=mix(g,g.math('MAXIMUM',depth,1e-5),1.0,ortho)
-        inside=g.math('MULTIPLY',g.math('GREATER_THAN',depth,0.0),g.math('MULTIPLY',
-            g.math('LESS_THAN',g.math('DIVIDE',g.math('ABSOLUTE',sx.outputs[0]),d),tx),
-            g.math('LESS_THAN',g.math('DIVIDE',g.math('ABSOLUTE',sx.outputs[1]),d),ty)))
-        old=g.math('GREATER_THAN',read(g,'sf_age'),P('emit_cam_grace'))
-        dead=g.math('MAXIMUM',dead,g.math('MULTIPLY',g.math('SUBTRACT',1.0,inside),old))
-    children=[]
-    def iadd(a,b_,label):
-        n=g.node('FunctionNodeIntegerMath',label,operation='ADD');g.feed(n.inputs[0],a);g.feed(n.inputs[1],b_);return n.outputs[0]
-    for i,e,w,m in spawns:
-        # Events: particles that die, bounce or reach an age make new particles where they are.
-        Q=lambda name,expr='v',m=m:g.scalar(m,'sf.effects[0].'+name,expr)
-        ev=e.p_event;age=read(g,'sf_age')
-        if ev=='DEATH':trig=dead
-        elif ev=='COLLIDE':
-            if not collide:continue
-            trig=g.math('GREATER_THAN',read(g,'sf_hit'),0.5)
-        elif ev=='AGE':
-            at=g.math('SUBTRACT',Q('p_spawn_age'),1e-4)
-            trig=g.math('MULTIPLY',g.math('GREATER_THAN',age,at),g.math('LESS_THAN',g.math('SUBTRACT',age,dt),at))
-        else:trig=1.0
-        chance=g.math('MULTIPLY',Q('p_spawn_chance'),w)
-        if ev=='RANDOM':chance=g.math('MULTIPLY',chance,dt)
-        lucky=g.math('LESS_THAN',rand(g,'FLOAT',0.0,1.0,g.math('ADD',frame,i*389.0),pid,'Spawn chance'),chance)
-        young=g.math('LESS_THAN',read(g,'sf_gen'),e.p_spawn_gens-0.5)
-        sel=g.math('MULTIPLY',g.math('MULTIPLY',trig,lucky),young)
-        if e.p_spawn_kill and ev!='DEATH':dead=g.math('MAXIMUM',dead,sel)
-        src=delete(g,state,g.math('LESS_THAN',sel,0.5))
-        dup=g.node('GeometryNodeDuplicateElements','Spawn '+m.name,domain='POINT');g.feed(dup.inputs['Geometry'],src);g.feed(dup.inputs['Amount'],Q('p_spawn_count'))
-        kid=dup.outputs['Geometry'];idx=g.node('GeometryNodeInputIndex').outputs[0]
-        seed=g.math('ADD',frame,i*131.0+17.0)
-        pv=read(g,'velocity','FLOAT_VECTOR')
-        d0=g.vector('NORMALIZE',g.vector('ADD',pv,g.vector('SCALE',unit_random(g,seed,idx,81),1e-4)))
-        rv=unit_random(g,seed,idx,83)
-        perp=g.vector('NORMALIZE',g.vector('SUBTRACT',rv,g.vector('SCALE',d0,g.vector('DOT_PRODUCT',rv,d0))))
-        # Uniform over the cone's solid angle.
-        cmin=g.math('COSINE',Q('p_spawn_spread'))
-        ca=g.math('SUBTRACT',1.0,g.math('MULTIPLY',rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,5.0),idx),g.math('SUBTRACT',1.0,cmin)))
-        sa=g.math('SQRT',g.math('MAXIMUM',g.math('SUBTRACT',1.0,g.math('MULTIPLY',ca,ca)),0.0))
-        dirn=g.vector('ADD',g.vector('SCALE',d0,ca),g.vector('SCALE',perp,sa))
-        sp_=g.math('MULTIPLY',Q('p_spawn_speed'),g.math('ADD',0.75,g.math('MULTIPLY',rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,6.0),idx),0.5)))
-        kid=store(g,kid,'velocity',g.vector('ADD',g.vector('SCALE',pv,Q('p_spawn_inherit')),g.vector('SCALE',dirn,sp_)),'FLOAT_VECTOR')
-        kid=store(g,kid,'sf_age',0.0)
-        kid=store(g,kid,'sf_life',g.math('MULTIPLY',Q('p_spawn_life'),g.math('ADD',0.8,g.math('MULTIPLY',rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,7.0),idx),0.4))))
-        kid=store(g,kid,'sf_size',g.math('MULTIPLY',read(g,'sf_size'),Q('p_spawn_size')))
-        kid=store(g,kid,'sf_gen',g.math('ADD',read(g,'sf_gen'),1.0))
-        for a in ('sf_hit','sf_stuck','sf_hold'):kid=store(g,kid,a,0.0)
-        # Max Particles counts spawned particles too.
-        used=count(g,state)
-        for c in children:used=g.math('ADD',used,count(g,c))
-        kid=delete(g,kid,g.math('GREATER_THAN',idx,g.math('SUBTRACT',g.math('SUBTRACT',P('emit_max'),used),0.5)))
-        idx=g.node('GeometryNodeInputIndex').outputs[0]
-        kid=store(g,kid,'sf_id',iadd(next_id,idx,'Spawned ID'),'INT')
-        size=g.node('GeometryNodeAttributeDomainSize','Spawned',component='POINTCLOUD');g.feed(size.inputs[0],kid)
-        next_id=iadd(next_id,size.outputs['Point Count'],'Next ID after spawn')
-        children.append(kid)
-    alive=delete(g,state,dead)
-    if children:alive=join(g,alive,*children)
+    def iadd(self, a, b_, label):
+        n = self.g.node('FunctionNodeIntegerMath', label, operation='ADD')
+        self.g.feed(n.inputs[0], a)
+        self.g.feed(n.inputs[1], b_)
+        return n.outputs[0]
 
-    # ---- births --------------------------------------------------------------------------
-    window=g.math('MULTIPLY',g.math('GREATER_THAN',frame,g.math('SUBTRACT',P('emit_start'),0.5)),g.math('LESS_THAN',frame,g.math('ADD',P('emit_end'),0.5)))
-    room=g.math('MAXIMUM',g.math('SUBTRACT',P('emit_max'),count(g,alive)),0.0)
-    if s.emit_count_mode=='TOTAL':
-        wanted=g.math('DIVIDE',P('emit_total'),g.math('MAXIMUM',g.math('ADD',g.math('SUBTRACT',P('emit_end'),P('emit_start')),1.0),1.0))
-        wanted=g.math('MULTIPLY',wanted,window)
-    elif s.emit_count_mode=='PULSE':
-        beat=g.math('LESS_THAN',g.math('FLOORED_MODULO',g.math('SUBTRACT',frame,P('emit_start')),g.math('MAXIMUM',P('emit_pulse'),1.0)),0.5)
-        wanted=g.math('MULTIPLY',g.math('MULTIPLY',P('emit_total'),beat),window)
-    elif s.emit_count_mode=='BURST':
-        wanted=g.math('MULTIPLY',P('emit_total'),g.math('LESS_THAN',g.math('ABSOLUTE',g.math('SUBTRACT',frame,P('emit_start'))),0.5))
+
+def _mod_turbulence(ctx, m, e, Q, v, wdt):
+    """Sample Turbulence in modifier local space, rotate flow back to simulation space, and add Drift along -Z."""
+    g = ctx.g
+    finfo = ctx.frame_of(m)
+    inv = g.node('FunctionNodeInvertMatrix')
+    g.feed(inv.inputs[0], finfo.outputs['Transform'])
+    mp = g.node('FunctionNodeTransformPoint', 'Into turbulence space')
+    g.feed(mp.inputs[0], ctx.pos)
+    g.feed(mp.inputs[1], inv.outputs['Matrix'])
+    local_flow = turbulence_vector(g, m, 'sf.effects[0]', e, mp.outputs[0], ctx.seconds)
+    rot_flow = g.node('FunctionNodeRotateVector', 'Out of turbulence space')
+    g.feed(rot_flow.inputs['Vector'], local_flow)
+    g.feed(rot_flow.inputs['Rotation'], finfo.outputs['Rotation'])
+    flow = g.vector('SCALE', rot_flow.outputs['Vector'], Q('p_amount'))
+    drift = g.vector('SCALE', ctx.axis_of(m, -1.0), Q('p_drift'))
+    flow = g.vector('ADD', flow, drift)
+    if e.p_turb_mode == 'FLOW':
+        return vmix(g, v, flow, g.clamp(g.math('MULTIPLY', Q('p_rate'), wdt)))
+    return g.vector('ADD', v, g.vector('SCALE', flow, wdt))
+
+
+def _mod_vortex_attract(ctx, t, m, Q, v, wdt):
+    g = ctx.g
+    c = ctx.frame_of(m).outputs['Location']
+    axis = ctx.axis_of(m, 1.0)
+    r = g.vector('SUBTRACT', ctx.pos, c)
+    if t == 'ATTRACT':
+        acc = g.vector('SCALE', g.vector('NORMALIZE', r), g.math('MULTIPLY', Q('p_amount'), -1.0))
     else:
-        wanted=g.math('MULTIPLY',g.math('MULTIPLY',P('emit_rate'),dt),window)
-    seed=g.math('ADD',frame,g.math('MULTIPLY',P('emit_seed'),7919.0))
-    births=None;color_src=None
-    all_at_once=s.emit_count_mode in {'BURST','PULSE'}
+        ax = g.vector('NORMALIZE', axis)
+        rp = g.vector('SUBTRACT', r, g.vector('SCALE', ax, g.vector('DOT_PRODUCT', r, ax)))
+        tangent = g.vector('NORMALIZE', g.vector('CROSS_PRODUCT', ax, rp))
+        acc = g.vector(
+            'ADD',
+            g.vector(
+                'ADD',
+                g.vector('SCALE', tangent, Q('p_amount')),
+                g.vector('SCALE', g.vector('NORMALIZE', rp), g.math('MULTIPLY', Q('p_pull'), -1.0)),
+            ),
+            g.vector('SCALE', ax, Q('p_lift')),
+        )
+    return g.vector('ADD', v, g.vector('SCALE', acc, wdt))
+
+
+def _mod_curve(ctx, i, e, Q, v, w, wdt, pre_store, kills):
+    if e.p_object is None:
+        return v
+    g = ctx.g
+    info = ctx.obj_info(e.p_object, 'Follow curve')
+    fac_cap = g.node('GeometryNodeCaptureAttribute', 'Curve factor', domain='POINT')
+    fac_cap.capture_items.new('FLOAT', 'Factor')
+    g.feed(fac_cap.inputs['Geometry'], ctx.geometry_of(info))
+    g.feed(fac_cap.inputs['Factor'], g.node('GeometryNodeSplineParameter').outputs['Factor'])
+    cp = g.node('GeometryNodeCurveToPoints', 'Curve samples', mode='COUNT')
+    g.feed(cp.inputs['Curve'], fac_cap.outputs['Geometry'])
+    g.feed(cp.inputs['Count'], Q('p_resolution'))
+    pts = cp.outputs['Points']
+    near_i = g.node('GeometryNodeSampleNearest', 'Nearest on curve', domain='POINT')
+    g.feed(near_i.inputs['Geometry'], pts)
+    g.feed(near_i.inputs['Sample Position'], ctx.pos)
+    idx = near_i.outputs['Index']
+    near = sample_index(g, pts, g.node('GeometryNodeInputPosition').outputs[0], idx)
+    tan = g.vector('NORMALIZE', sample_index(g, pts, cp.outputs['Tangent'], idx))
+    fac = sample_index(g, pts, fac_cap.outputs['Factor'], idx, 'FLOAT')
+    to = g.vector('SUBTRACT', near, ctx.pos)
+    dist = g.vector('LENGTH', to)
+    outside = g.math('MAXIMUM', g.math('SUBTRACT', dist, Q('p_radius')), 0.0)
+    pull = g.vector('SCALE', g.vector('NORMALIZE', to), g.math('MULTIPLY', outside, Q('p_pull')))
+    desired = g.vector('ADD', g.vector('SCALE', tan, Q('p_amount')), pull)
+    out_dir = g.vector('NORMALIZE', g.vector('ADD', g.vector('SCALE', to, -1.0), g.vector('SCALE', unit_random(g, 7.0, ctx.pid, 93), 0.01)))
+    desired = g.vector('ADD', desired, g.vector('SCALE', g.vector('NORMALIZE', g.vector('CROSS_PRODUCT', tan, out_dir)), Q('p_spiral')))
+    if e.p_release or e.p_release_chance > 0:
+        rel = 'sf_rel%d' % i
+        go = g.math('LESS_THAN', rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', ctx.frame, i * 211.0), ctx.pid, 'Release chance'), g.math('MULTIPLY', Q('p_release_chance'), ctx.dt))
+        if e.p_release:
+            go = g.math('MAXIMUM', go, g.math('MULTIPLY', g.math('GREATER_THAN', fac, 0.995), g.math('LESS_THAN', dist, g.math('ADD', Q('p_radius'), 0.1))))
+        pre_store.append((rel, g.math('MAXIMUM', read(g, rel), g.math('MULTIPLY', go, g.math('GREATER_THAN', w, 0.001)))))
+        wdt = g.math('MULTIPLY', wdt, g.math('SUBTRACT', 1.0, read(g, rel)))
+    v = vmix(g, v, desired, g.clamp(g.math('MULTIPLY', Q('p_rate'), wdt)))
+    end = g.math('MULTIPLY', g.math('MULTIPLY', Q('p_kill_end'), g.math('GREATER_THAN', fac, 0.995)), g.math('LESS_THAN', dist, g.math('ADD', Q('p_radius'), 0.05)))
+    kills.append(g.math('MULTIPLY', end, g.math('GREATER_THAN', w, 0.001)))
+    return v
+
+
+def _mod_follow(ctx, i, e, Q, v, w, wdt, pre_store, starts, held):
+    if e.p_object is None or e.p_object.type != 'MESH':
+        return v, held
+    g = ctx.g
+    cgeo = ctx.geometry_of(ctx.obj_info(e.p_object, 'Follow geometry'))
+    if e.p_follow_mode == 'FORM':
+        tri = g.node('GeometryNodeTriangulate')
+        g.feed(tri.inputs[0], cgeo)
+        area = g.node('GeometryNodeAttributeStatistic', 'Surface area', data_type='FLOAT', domain='FACE')
+        g.feed(area.inputs['Geometry'], tri.outputs[0])
+        g.feed(area.inputs['Attribute'], g.node('GeometryNodeInputMeshFaceArea').outputs[0])
+        dist = g.node('GeometryNodeDistributePointsOnFaces', 'Surface spots', distribute_method='RANDOM')
+        g.feed(dist.inputs['Mesh'], tri.outputs[0])
+        g.feed(dist.inputs['Density'], g.math('DIVIDE', Q('p_resolution'), g.math('MAXIMUM', area.outputs['Sum'], 1e-6)))
+        dist.inputs['Seed'].default_value = i * 31 + 7
+        spots = dist.outputs['Points']
+        size = g.node('GeometryNodeAttributeDomainSize', 'Spot count', component='POINTCLOUD')
+        g.feed(size.inputs[0], spots)
+        pick = rand(g, 'INT', 0, g.math('SUBTRACT', size.outputs['Point Count'], 1), i * 53 + 11, ctx.pid, 'Spot')
+        spot = sample_index(g, spots, g.node('GeometryNodeInputPosition').outputs[0], pick)
+        snorm = sample_index(g, spots, dist.outputs['Normal'], pick)
+        target = g.vector('ADD', spot, g.vector('SCALE', snorm, Q('p_height')))
+        if e.p_tex_color is not None:
+            uv = sample_index(g, spots, read(g, e.p_tex_uv or 'UVMap', 'FLOAT_VECTOR'), pick)
+            tx = g.node('GeometryNodeImageTexture', 'Form colour')
+            tx.inputs['Image'].default_value = e.p_tex_color
+            g.feed(tx.inputs['Vector'], uv)
+            pre_store.append(('sf_color', tx.outputs['Color'], 'FLOAT_COLOR', g.math('GREATER_THAN', w, 0.001)))
+        to = g.vector('SUBTRACT', target, ctx.pos)
+        desired = g.vector('SCALE', to, Q('p_amount'))
+        if e.p_form_start == 'OBJECT':
+            px = g.node('GeometryNodeProximity', 'Nearest surface (form)', target_element='FACES')
+            g.feed(px.inputs['Geometry'], tri.outputs[0])
+            g.feed(px.inputs['Sample Position'], ctx.pos)
+            desired = g.vector('ADD', desired, g.vector('SCALE', g.vector('SUBTRACT', px.outputs['Position'], ctx.pos), g.math('MULTIPLY', Q('p_amount'), 3.0)))
+        reach = g.math('MAXIMUM', g.math('LESS_THAN', Q('p_radius'), 1e-6), g.math('LESS_THAN', g.vector('LENGTH', to), Q('p_radius')))
+        v = vmix(g, v, desired, g.clamp(g.math('MULTIPLY', g.math('MULTIPLY', Q('p_rate'), wdt), reach)))
+        if e.p_hold:
+            arrived = g.math('MULTIPLY', g.math('LESS_THAN', g.vector('LENGTH', to), g.math('MAXIMUM', g.math('MULTIPLY', read(g, 'sf_size'), 2.0), 0.02)), g.math('GREATER_THAN', w, 0.001))
+            held = arrived if held is None else g.math('MAXIMUM', held, arrived)
+        off = g.vector('SCALE', unit_random(g, i * 71.0, ctx.pid, 5), g.math('MULTIPLY', Q('p_scatter'), rand(g, 'FLOAT', 0.0, 1.0, i * 71 + 9, ctx.pid, 'Scatter radius')))
+        if e.p_form_start == 'OBJECT':
+            other = rand(g, 'INT', 0, g.math('SUBTRACT', size.outputs['Point Count'], 1), i * 53 + 29, ctx.pid, 'Birth spot')
+            starts.append((g.vector('ADD', sample_index(g, spots, g.node('GeometryNodeInputPosition').outputs[0], other), off), g.math('GREATER_THAN', w, 0.001)))
+        else:
+            starts.append((g.vector('ADD', target, off), g.math('MULTIPLY', g.math('GREATER_THAN', Q('p_scatter'), 1e-6), g.math('GREATER_THAN', w, 0.001))))
+        return v, held
+    prox = g.node('GeometryNodeProximity', 'Nearest surface (follow)', target_element='FACES')
+    g.feed(prox.inputs['Geometry'], cgeo)
+    g.feed(prox.inputs['Sample Position'], ctx.pos)
+    ns = g.node('GeometryNodeSampleNearestSurface', 'Surface normal (follow)', data_type='FLOAT_VECTOR')
+    g.feed(ns.inputs['Mesh'], cgeo)
+    g.feed(sock(ns, 'Value', 'VECTOR'), g.node('GeometryNodeInputNormal').outputs[0])
+    g.feed(ns.inputs['Sample Position'], ctx.pos)
+    n = g.vector('NORMALIZE', sock(ns, 'Value', 'VECTOR', out=True))
+    target = g.vector('ADD', prox.outputs['Position'], g.vector('SCALE', n, Q('p_height')))
+    to = g.vector('SUBTRACT', target, ctx.pos)
+    vt = g.vector('SUBTRACT', v, g.vector('SCALE', n, g.vector('DOT_PRODUCT', v, n)))
+    desired = g.vector('ADD', vt, g.vector('SCALE', to, Q('p_amount')))
+    reach = g.math('MAXIMUM', g.math('LESS_THAN', Q('p_radius'), 1e-6), g.math('LESS_THAN', prox.outputs['Distance'], Q('p_radius')))
+    return vmix(g, v, desired, g.clamp(g.math('MULTIPLY', g.math('MULTIPLY', Q('p_rate'), wdt), reach))), held
+
+
+def _mod_separate_flock(ctx, t, Q, v, wdt):
+    g = ctx.g
+    near = g.node('GeometryNodeIndexOfNearest', 'Nearest particle')
+    g.feed(near.inputs['Position'], ctx.pos)
+    at = g.node('GeometryNodeFieldAtIndex', 'Neighbour position', data_type='FLOAT_VECTOR', domain='POINT')
+    g.feed(at.inputs['Value'], g.node('GeometryNodeInputPosition').outputs[0])
+    g.feed(at.inputs['Index'], near.outputs['Index'])
+    away = g.vector('SUBTRACT', ctx.pos, at.outputs[0])
+    gap = g.vector('LENGTH', away)
+    rad = Q('p_radius', 'max(v,0.0001)') if t == 'SEPARATE' else g.math('MULTIPLY', Q('p_radius', 'max(v,0.0001)'), 0.3)
+    close = g.math('MULTIPLY', g.math('MAXIMUM', g.math('SUBTRACT', 1.0, g.math('DIVIDE', gap, rad)), 0.0), near.outputs['Has Neighbor'])
+    push = g.vector('SCALE', g.vector('NORMALIZE', away), g.math('MULTIPLY', close, Q('p_amount' if t == 'SEPARATE' else 'p_pull')))
+    v = g.vector('ADD', v, g.vector('SCALE', push, g.math('MULTIPLY', wdt, ctx.inv_mass)))
+    if t == 'FLOCK':
+        cell = g.vector('FLOOR', g.vector('SCALE', ctx.pos, g.math('DIVIDE', 1.0, Q('p_radius', 'max(v,0.0001)'))))
+        cx_ = g.node('ShaderNodeSeparateXYZ')
+        g.feed(cx_.inputs[0], cell)
+        wrap = lambda c: g.math('FLOORED_MODULO', c, 256.0)
+        cid = g.math('ADD', wrap(cx_.outputs[0]), g.math('ADD', g.math('MULTIPLY', wrap(cx_.outputs[1]), 256.0), g.math('MULTIPLY', wrap(cx_.outputs[2]), 65536.0)))
+        cid_i = g.node('FunctionNodeFloatToInt', rounding_mode='ROUND')
+        g.feed(cid_i.inputs[0], cid)
+
+        def total(val, kind):
+            n = g.node('GeometryNodeAccumulateField', 'Flock ' + kind, data_type=kind, domain='POINT')
+            g.feed(n.inputs['Value'], val)
+            g.feed(n.inputs['Group ID'], cid_i.outputs[0])
+            return n.outputs['Total']
+
+        k = g.math('MAXIMUM', total(1.0, 'FLOAT'), 1.0)
+        centre = g.vector('SCALE', total(ctx.pos, 'FLOAT_VECTOR'), g.math('DIVIDE', 1.0, k))
+        avg_v = g.vector('SCALE', total(ctx.vel, 'FLOAT_VECTOR'), g.math('DIVIDE', 1.0, k))
+        v = g.vector('ADD', v, g.vector('SCALE', g.vector('SUBTRACT', centre, ctx.pos), g.math('MULTIPLY', Q('p_amount'), wdt)))
+        v = vmix(g, v, avg_v, g.clamp(g.math('MULTIPLY', Q('p_rate'), wdt)))
+    return v
+
+
+def _apply_motion_modifiers(ctx, mods):
+    g = ctx.g
+    v = ctx.vel
+    clear_on = g.math('MULTIPLY', g.math('GREATER_THAN', ctx.P('emit_clear_frame'), 0.5), g.math('GREATER_THAN', ctx.frame, g.math('SUBTRACT', ctx.P('emit_clear_frame'), 0.5)))
+    v = g.vector('ADD', v, g.vector('SCALE', combine(g, 0.0, 0.0, g.math('MULTIPLY', clear_on, ctx.P('emit_clear_strength'))), ctx.dt))
+    if ctx.s.emit_forces:
+        from . import forces
+        f = forces.force_vector(g, ctx.obj, ctx.lpos, ctx.to_local_dir(ctx.vel), ctx.seconds)
+        if f is not None:
+            v = g.vector('ADD', v, g.vector('SCALE', ctx.to_world_dir(f), g.math('MULTIPLY', ctx.dt, ctx.inv_mass)))
+    freeze = None
+    kills = []
+    collide = []
+    spin = None
+    sticky = []
+    starts = []
+    held = None
+    spawns = []
+    pre_store = []
+    for i, layer, m, e in mods:
+        t = e.pmod
+        Q = lambda name, expr='v', m=m: g.scalar(m, 'sf.effects[0].' + name, expr)
+        if t in LOOK_ONLY:
+            continue
+        w = ctx.weight(m, i, ctx.lpos)
+        if e.p_over != 'NONE':
+            if e.p_over == 'LIFE':
+                ot = g.math('DIVIDE', read(g, 'sf_age'), g.math('MAXIMUM', read(g, 'sf_life'), 1e-4))
+            else:
+                ot = g.math('DIVIDE', g.vector('LENGTH', read(g, 'velocity', 'FLOAT_VECTOR')), Q('p_over_speed'))
+            w = g.math('MULTIPLY', w, mix(g, Q('p_over_start'), Q('p_over_end'), g.clamp(ot)))
+        if t in {'WIND', 'TURBULENCE', 'DRAG', 'VORTEX', 'ATTRACT'}:
+            w = g.math('MULTIPLY', w, ctx.inv_mass)
+        wdt = g.math('MULTIPLY', w, ctx.dt)
+        if t == 'GRAVITY':
+            v = g.vector('ADD', v, g.vector('SCALE', ctx.axis_of(m, -1.0), g.math('MULTIPLY', Q('p_amount'), wdt)))
+        elif t == 'WIND':
+            target = g.vector('SCALE', ctx.axis_of(m, -1.0), Q('p_amount'))
+            v = vmix(g, v, target, g.clamp(g.math('MULTIPLY', Q('p_rate'), wdt)))
+        elif t == 'TURBULENCE':
+            v = _mod_turbulence(ctx, m, e, Q, v, wdt)
+        elif t == 'DRAG':
+            v = g.vector('SCALE', v, g.math('EXPONENT', g.math('MULTIPLY', g.math('MULTIPLY', Q('p_amount'), wdt), -1.0)))
+        elif t == 'LIMIT':
+            sp = g.vector('LENGTH', v)
+            want = g.math('MINIMUM', g.math('MAXIMUM', sp, Q('p_min')), Q('p_amount'))
+            v = g.vector('SCALE', v, mix(g, 1.0, g.math('DIVIDE', want, g.math('MAXIMUM', sp, 1e-5)), w))
+        elif t in {'VORTEX', 'ATTRACT'}:
+            v = _mod_vortex_attract(ctx, t, m, Q, v, wdt)
+        elif t == 'CURVE':
+            v = _mod_curve(ctx, i, e, Q, v, w, wdt, pre_store, kills)
+        elif t == 'FOLLOW':
+            v, held = _mod_follow(ctx, i, e, Q, v, w, wdt, pre_store, starts, held)
+        elif t in {'SEPARATE', 'FLOCK'}:
+            v = _mod_separate_flock(ctx, t, Q, v, wdt)
+        elif t == 'STICKY':
+            sticky.append((i, e, w, m))
+        elif t == 'SPAWN':
+            spawns.append((i, e, w, m))
+        elif t == 'FREEZE':
+            keep = g.math('SUBTRACT', 1.0, g.clamp(w))
+            freeze = keep if freeze is None else g.math('MULTIPLY', freeze, keep)
+        elif t == 'COLLIDE':
+            collide.append((i, e, w, m))
+        elif t == 'KILL':
+            if e.p_kill_mode == 'SLOW':
+                kills.append(g.math('MULTIPLY', g.math('LESS_THAN', g.vector('LENGTH', ctx.vel), Q('p_min')), g.math('GREATER_THAN', w, 0.001)))
+            else:
+                chance = rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', ctx.frame, i * 131.0), ctx.pid, 'Kill chance')
+                kills.append(g.math('LESS_THAN', chance, g.math('MULTIPLY', Q('p_amount'), wdt)))
+        elif t == 'SPIN' and e.p_spin_mode == 'SPIN':
+            axis = unit_random(g, i * 17.0, ctx.pid, 3)
+            rate = g.math('MULTIPLY', g.math('MULTIPLY', Q('p_amount'), 6.2831853), mix(g, 1.0, rand(g, 'FLOAT', 0.0, 2.0, i * 17.0 + 9, ctx.pid), Q('p_random')))
+            step = g.vector('SCALE', axis, g.math('MULTIPLY', rate, wdt))
+            spin = step if spin is None else g.vector('ADD', spin, step)
+    if freeze is not None:
+        v = g.vector('SCALE', v, freeze)
+    if sticky:
+        v = g.vector('SCALE', v, g.math('SUBTRACT', 1.0, read(g, 'sf_stuck')))
+    return v, kills, collide, spin, sticky, starts, held, spawns, pre_store
+
+
+def _apply_collisions(ctx, state, collide):
+    if not collide:
+        return state
+    g = ctx.g
+    state = store(g, state, 'sf_hit', 0.0)
+    state = store(g, state, 'sf_prev', g.vector('SUBTRACT', g.node('GeometryNodeInputPosition').outputs[0], g.vector('SCALE', read(g, 'velocity', 'FLOAT_VECTOR'), ctx.dt)), 'FLOAT_VECTOR')
+    for i, e, w, m in collide:
+        Q = lambda name, expr='v', m=m: g.scalar(m, 'sf.effects[0].' + name, expr)
+        on = g.math('GREATER_THAN', w, 0.001)
+
+        def bounce(cv, n, i=i, Q=Q):
+            vn = g.vector('DOT_PRODUCT', cv, n)
+            vt = g.vector('SUBTRACT', cv, g.vector('SCALE', n, vn))
+            out = g.vector('SUBTRACT', g.vector('SCALE', vt, g.math('SUBTRACT', 1.0, Q('p_friction'))), g.vector('SCALE', n, g.math('MULTIPLY', vn, Q('p_bounce'))))
+            rough = g.vector('SCALE', unit_random(g, g.math('ADD', ctx.frame, i * 97.0), ctx.pid, 71), g.math('MULTIPLY', g.vector('LENGTH', out), Q('p_bounce_scatter')))
+            out = g.vector('ADD', out, rough)
+            out = g.vector('SUBTRACT', out, g.vector('SCALE', n, g.math('MINIMUM', g.vector('DOT_PRODUCT', out, n), 0.0)))
+            return out, vn
+
+        radius = read(g, 'sf_size')
+        mode = e.p_collide_mode
+        if mode in {'OBJECT', 'COLLECTION'}:
+            if mode == 'OBJECT':
+                if e.p_object is None or e.p_object.type != 'MESH':
+                    continue
+                cgeo = ctx.geometry_of(ctx.obj_info(e.p_object, 'Collider'))
+            else:
+                if e.p_collection is None:
+                    continue
+                ci = g.node('GeometryNodeCollectionInfo', 'Collider collection', transform_space=ctx.space)
+                ci.inputs['Collection'].default_value = e.p_collection
+                ci.inputs['Separate Children'].default_value = False
+                ci.inputs['Reset Children'].default_value = False
+                rl = g.node('GeometryNodeRealizeInstances')
+                g.feed(rl.inputs[0], ci.outputs[0])
+                cgeo = rl.outputs[0]
+            side = e.p_collide_side
+            p = g.node('GeometryNodeInputPosition').outputs[0]
+            cv = read(g, 'velocity', 'FLOAT_VECTOR')
+            was = read(g, 'sf_prev', 'FLOAT_VECTOR')
+            step = g.vector('SUBTRACT', p, was)
+            ray = g.node('GeometryNodeRaycast', 'Path through collider', data_type='FLOAT')
+            g.feed(ray.inputs['Target Geometry'], cgeo)
+            g.feed(ray.inputs['Source Position'], was)
+            g.feed(ray.inputs['Ray Direction'], g.vector('NORMALIZE', step))
+            g.feed(ray.inputs['Ray Length'], g.math('ADD', g.vector('LENGTH', step), radius))
+            hn = g.vector('NORMALIZE', ray.outputs['Hit Normal'])
+            facing = g.vector('DOT_PRODUCT', cv, hn)
+            if side == 'OUTSIDE':
+                nr = hn
+                ok = g.math('LESS_THAN', facing, 0.0)
+            elif side == 'INSIDE':
+                nr = g.vector('SCALE', hn, -1.0)
+                ok = g.math('GREATER_THAN', facing, 0.0)
+            else:
+                nr = g.vector('SCALE', hn, g.math('MULTIPLY', g.math('SIGN', facing), -1.0))
+                ok = 1.0
+            crossed = g.math('MULTIPLY', g.math('MULTIPLY', ray.outputs['Is Hit'], ok), on)
+            bv, _ = bounce(cv, nr)
+            sel = g.math('GREATER_THAN', crossed, 0.5)
+            state = store(g, state, 'sf_hit', g.math('MAXIMUM', read(g, 'sf_hit'), crossed))
+            sp = g.node('GeometryNodeSetPosition', 'Back to the surface')
+            g.feed(sp.inputs['Geometry'], state)
+            g.feed(sp.inputs['Selection'], sel)
+            g.feed(sp.inputs['Position'], g.vector('ADD', ray.outputs['Hit Position'], g.vector('SCALE', nr, radius)))
+            state = sp.outputs[0]
+            state = store(g, state, 'velocity', vmix(g, cv, bv, crossed), 'FLOAT_VECTOR')
+            p = g.node('GeometryNodeInputPosition').outputs[0]
+            cv = read(g, 'velocity', 'FLOAT_VECTOR')
+            prox = g.node('GeometryNodeProximity', 'Nearest surface', target_element='FACES')
+            g.feed(prox.inputs['Geometry'], cgeo)
+            g.feed(prox.inputs['Sample Position'], p)
+            ns = g.node('GeometryNodeSampleNearestSurface', 'Surface normal', data_type='FLOAT_VECTOR')
+            g.feed(ns.inputs['Mesh'], cgeo)
+            g.feed(sock(ns, 'Value', 'VECTOR'), g.node('GeometryNodeInputNormal').outputs[0])
+            g.feed(ns.inputs['Sample Position'], p)
+            n = g.vector('NORMALIZE', sock(ns, 'Value', 'VECTOR', out=True))
+            base = prox.outputs['Position']
+            if side == 'INSIDE':
+                n = g.vector('SCALE', n, -1.0)
+            elif side == 'ANY':
+                prev_side = g.vector('DOT_PRODUCT', g.vector('SUBTRACT', read(g, 'sf_prev', 'FLOAT_VECTOR'), base), n)
+                n = g.vector('SCALE', n, g.math('SIGN', g.math('ADD', prev_side, 1e-6)))
+            near = g.math('LESS_THAN', prox.outputs['Distance'], g.math('ADD', g.math('ADD', radius, g.math('MULTIPLY', g.vector('LENGTH', cv), g.math('MULTIPLY', ctx.dt, 2.0))), 0.02))
+        else:
+            p = g.node('GeometryNodeInputPosition').outputs[0]
+            cv = read(g, 'velocity', 'FLOAT_VECTOR')
+            n = ctx.axis_of(m, 1.0)
+            base = ctx.frame_of(m).outputs['Location']
+            near = 1.0
+        sd = g.math('SUBTRACT', g.vector('DOT_PRODUCT', g.vector('SUBTRACT', p, base), n), radius)
+        hit = g.math('MULTIPLY', g.math('MULTIPLY', g.math('LESS_THAN', sd, 0.0), near), on)
+        bounced, vn = bounce(cv, n)
+        incoming = g.math('MULTIPLY', hit, g.math('LESS_THAN', vn, 0.0))
+        state = store(g, state, 'sf_hit', g.math('MAXIMUM', read(g, 'sf_hit'), incoming))
+        state = store(g, state, 'velocity', vmix(g, cv, bounced, incoming), 'FLOAT_VECTOR')
+        push = g.node('GeometryNodeSetPosition', 'Push out of ' + ('floor' if mode == 'FLOOR' else 'collider'))
+        g.feed(push.inputs['Geometry'], state)
+        g.feed(push.inputs['Offset'], g.vector('SCALE', n, g.math('MULTIPLY', g.math('MULTIPLY', sd, -1.0), hit)))
+        state = push.outputs[0]
+    return state
+
+
+def _apply_sticky(ctx, state, sticky):
+    g = ctx.g
+    for i, e, w, m in sticky:
+        if e.p_object is None or e.p_object.type != 'MESH':
+            continue
+        Q = lambda name, expr='v', m=m: g.scalar(m, 'sf.effects[0].' + name, expr)
+        info = ctx.obj_info(e.p_object, 'Sticky surface')
+        cgeo = ctx.geometry_of(info)
+        T = info.outputs['Transform'] if ctx.world else None
+
+        def rot(vec, inverse=False, T=T):
+            if T is None:
+                return vec
+            mat = T
+            if inverse:
+                iv = g.node('FunctionNodeInvertMatrix')
+                g.feed(iv.inputs[0], T)
+                mat = iv.outputs['Matrix']
+            n = g.node('FunctionNodeTransformDirection', 'Sticky ' + ('into mesh' if inverse else 'out of mesh'))
+            g.feed(n.inputs[0], vec)
+            g.feed(n.inputs[1], mat)
+            return n.outputs[0]
+
+        def face_centre(index):
+            n = g.node('GeometryNodeSampleIndex', 'Stuck face centre', data_type='FLOAT_VECTOR', domain='FACE')
+            g.feed(n.inputs['Geometry'], cgeo)
+            g.feed(sock(n, 'Value', 'VECTOR'), g.node('GeometryNodeInputPosition').outputs[0])
+            g.feed(n.inputs['Index'], index)
+            return sock(n, 'Value', 'VECTOR', out=True)
+
+        p = g.node('GeometryNodeInputPosition').outputs[0]
+        cv = read(g, 'velocity', 'FLOAT_VECTOR')
+        stuck = read(g, 'sf_stuck')
+        prox = g.node('GeometryNodeProximity', 'Nearest surface (sticky)', target_element='FACES')
+        g.feed(prox.inputs['Geometry'], cgeo)
+        g.feed(prox.inputs['Sample Position'], p)
+        nf = g.node('GeometryNodeSampleNearest', 'Nearest face', domain='FACE')
+        g.feed(nf.inputs['Geometry'], cgeo)
+        g.feed(nf.inputs['Sample Position'], p)
+        reach = g.math('ADD', g.math('ADD', read(g, 'sf_size'), Q('p_height')), g.math('MULTIPLY', g.vector('LENGTH', cv), ctx.dt))
+        touch = g.math('MULTIPLY', g.math('LESS_THAN', prox.outputs['Distance'], reach), g.math('GREATER_THAN', w, 0.001))
+        lucky = g.math('LESS_THAN', rand(g, 'FLOAT', 0.0, 1.0, i * 313.0 + 5, ctx.pid, 'Stick chance'), Q('p_amount'))
+        new = g.math('MULTIPLY', g.math('MULTIPLY', touch, lucky), g.math('LESS_THAN', stuck, 0.5))
+        face = mix(g, read(g, 'sf_stick_face'), nf.outputs['Index'], new)
+        state = store(g, state, 'sf_stick_face', face, 'INT')
+        off = rot(g.vector('SUBTRACT', prox.outputs['Position'], face_centre(read(g, 'sf_stick_face', 'INT'))), inverse=True)
+        state = store(g, state, 'sf_stick_off', vmix(g, read(g, 'sf_stick_off', 'FLOAT_VECTOR'), off, new), 'FLOAT_VECTOR')
+        release = g.math('LESS_THAN', rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', ctx.frame, i * 977.0), ctx.pid, 'Release chance'), g.math('MULTIPLY', Q('p_min'), ctx.dt))
+        now = g.math('MULTIPLY', g.math('MAXIMUM', stuck, new), g.math('SUBTRACT', 1.0, release))
+        state = store(g, state, 'sf_stuck', now)
+        ride = g.vector('ADD', face_centre(read(g, 'sf_stick_face', 'INT')), rot(read(g, 'sf_stick_off', 'FLOAT_VECTOR')))
+        sp = g.node('GeometryNodeSetPosition', 'Ride the mesh')
+        g.feed(sp.inputs['Geometry'], state)
+        g.feed(sp.inputs['Selection'], g.math('GREATER_THAN', read(g, 'sf_stuck'), 0.5))
+        g.feed(sp.inputs['Position'], ride)
+        state = sp.outputs[0]
+        state = store(g, state, 'velocity', g.vector('SCALE', read(g, 'velocity', 'FLOAT_VECTOR'), g.math('SUBTRACT', 1.0, read(g, 'sf_stuck'))), 'FLOAT_VECTOR')
+    return state
+
+
+def _apply_camera_kill(ctx, dead):
+    g, s = ctx.g, ctx.s
+    cam = (s.emit_cam_object or bpy.context.scene.camera) if s.emit_cam_kill else None
+    if cam is None or cam.type != 'CAMERA':
+        return dead
+    ci = ctx.obj_info(cam, 'Kill camera', geometry=False)
+    ivc = g.node('FunctionNodeInvertMatrix')
+    g.feed(ivc.inputs[0], ci.outputs['Transform'])
+    cp = g.node('FunctionNodeTransformPoint', 'Into camera')
+    g.feed(cp.inputs[0], g.node('GeometryNodeInputPosition').outputs[0])
+    g.feed(cp.inputs[1], ivc.outputs['Matrix'])
+    sx = g.node('ShaderNodeSeparateXYZ')
+    g.feed(sx.inputs[0], cp.outputs[0])
+    depth = g.math('MULTIPLY', sx.outputs[2], -1.0)
+    scn = bpy.context.scene
+    rx = g.scalar(scn, 'render.resolution_x')
+    ry = g.scalar(scn, 'render.resolution_y')
+    big = g.math('MAXIMUM', rx, ry)
+    ortho = g.math('COMPARE', g.scalar(cam, 'data.type'), 1.0)
+    th = mix(g, g.math('TANGENT', g.math('MULTIPLY', g.scalar(cam, 'data.angle'), 0.5)), g.math('MULTIPLY', g.scalar(cam, 'data.ortho_scale'), 0.5), ortho)
+    grow = g.math('ADD', 1.0, ctx.P('emit_cam_margin'))
+    tx = g.math('MULTIPLY', g.math('MULTIPLY', th, g.math('DIVIDE', rx, big)), grow)
+    ty = g.math('MULTIPLY', g.math('MULTIPLY', th, g.math('DIVIDE', ry, big)), grow)
+    d = mix(g, g.math('MAXIMUM', depth, 1e-5), 1.0, ortho)
+    inside = g.math(
+        'MULTIPLY',
+        g.math('GREATER_THAN', depth, 0.0),
+        g.math(
+            'MULTIPLY',
+            g.math('LESS_THAN', g.math('DIVIDE', g.math('ABSOLUTE', sx.outputs[0]), d), tx),
+            g.math('LESS_THAN', g.math('DIVIDE', g.math('ABSOLUTE', sx.outputs[1]), d), ty),
+        ),
+    )
+    old = g.math('GREATER_THAN', read(g, 'sf_age'), ctx.P('emit_cam_grace'))
+    return g.math('MAXIMUM', dead, g.math('MULTIPLY', g.math('SUBTRACT', 1.0, inside), old))
+
+
+def _apply_spawns(ctx, state, dead, spawns, collide, next_id):
+    g = ctx.g
+    children = []
+    for i, e, w, m in spawns:
+        Q = lambda name, expr='v', m=m: g.scalar(m, 'sf.effects[0].' + name, expr)
+        ev = e.p_event
+        age = read(g, 'sf_age')
+        if ev == 'DEATH':
+            trig = dead
+        elif ev == 'COLLIDE':
+            if not collide:
+                continue
+            trig = g.math('GREATER_THAN', read(g, 'sf_hit'), 0.5)
+        elif ev == 'AGE':
+            at = g.math('SUBTRACT', Q('p_spawn_age'), 1e-4)
+            trig = g.math('MULTIPLY', g.math('GREATER_THAN', age, at), g.math('LESS_THAN', g.math('SUBTRACT', age, ctx.dt), at))
+        else:
+            trig = 1.0
+        chance = g.math('MULTIPLY', Q('p_spawn_chance'), w)
+        if ev == 'RANDOM':
+            chance = g.math('MULTIPLY', chance, ctx.dt)
+        lucky = g.math('LESS_THAN', rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', ctx.frame, i * 389.0), ctx.pid, 'Spawn chance'), chance)
+        young = g.math('LESS_THAN', read(g, 'sf_gen'), e.p_spawn_gens - 0.5)
+        sel = g.math('MULTIPLY', g.math('MULTIPLY', trig, lucky), young)
+        if e.p_spawn_kill and ev != 'DEATH':
+            dead = g.math('MAXIMUM', dead, sel)
+        src = delete(g, state, g.math('LESS_THAN', sel, 0.5))
+        dup = g.node('GeometryNodeDuplicateElements', 'Spawn ' + m.name, domain='POINT')
+        g.feed(dup.inputs['Geometry'], src)
+        g.feed(dup.inputs['Amount'], Q('p_spawn_count'))
+        kid = dup.outputs['Geometry']
+        idx = g.node('GeometryNodeInputIndex').outputs[0]
+        seed = g.math('ADD', ctx.frame, i * 131.0 + 17.0)
+        pv = read(g, 'velocity', 'FLOAT_VECTOR')
+        d0 = g.vector('NORMALIZE', g.vector('ADD', pv, g.vector('SCALE', unit_random(g, seed, idx, 81), 1e-4)))
+        rv = unit_random(g, seed, idx, 83)
+        perp = g.vector('NORMALIZE', g.vector('SUBTRACT', rv, g.vector('SCALE', d0, g.vector('DOT_PRODUCT', rv, d0))))
+        cmin = g.math('COSINE', Q('p_spawn_spread'))
+        ca = g.math('SUBTRACT', 1.0, g.math('MULTIPLY', rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 5.0), idx), g.math('SUBTRACT', 1.0, cmin)))
+        sa = g.math('SQRT', g.math('MAXIMUM', g.math('SUBTRACT', 1.0, g.math('MULTIPLY', ca, ca)), 0.0))
+        dirn = g.vector('ADD', g.vector('SCALE', d0, ca), g.vector('SCALE', perp, sa))
+        sp_ = g.math('MULTIPLY', Q('p_spawn_speed'), g.math('ADD', 0.75, g.math('MULTIPLY', rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 6.0), idx), 0.5)))
+        kid = store(g, kid, 'velocity', g.vector('ADD', g.vector('SCALE', pv, Q('p_spawn_inherit')), g.vector('SCALE', dirn, sp_)), 'FLOAT_VECTOR')
+        kid = store(g, kid, 'sf_age', 0.0)
+        kid = store(g, kid, 'sf_life', g.math('MULTIPLY', Q('p_spawn_life'), g.math('ADD', 0.8, g.math('MULTIPLY', rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 7.0), idx), 0.4))))
+        kid = store(g, kid, 'sf_size', g.math('MULTIPLY', read(g, 'sf_size'), Q('p_spawn_size')))
+        kid = store(g, kid, 'sf_gen', g.math('ADD', read(g, 'sf_gen'), 1.0))
+        for a in ('sf_hit', 'sf_stuck', 'sf_hold'):
+            kid = store(g, kid, a, 0.0)
+        used = count(g, state)
+        for c in children:
+            used = g.math('ADD', used, count(g, c))
+        kid = delete(g, kid, g.math('GREATER_THAN', idx, g.math('SUBTRACT', g.math('SUBTRACT', ctx.P('emit_max'), used), 0.5)))
+        idx = g.node('GeometryNodeInputIndex').outputs[0]
+        kid = store(g, kid, 'sf_id', ctx.iadd(next_id, idx, 'Spawned ID'), 'INT')
+        size = g.node('GeometryNodeAttributeDomainSize', 'Spawned', component='POINTCLOUD')
+        g.feed(size.inputs[0], kid)
+        next_id = ctx.iadd(next_id, size.outputs['Point Count'], 'Next ID after spawn')
+        children.append(kid)
+    return dead, children, next_id
+
+
+def _build_births(ctx, alive, starts, next_id):
+    g, obj, s, P = ctx.g, ctx.obj, ctx.s, ctx.P
+    window = g.math('MULTIPLY', g.math('GREATER_THAN', ctx.frame, g.math('SUBTRACT', P('emit_start'), 0.5)), g.math('LESS_THAN', ctx.frame, g.math('ADD', P('emit_end'), 0.5)))
+    room = g.math('MAXIMUM', g.math('SUBTRACT', P('emit_max'), count(g, alive)), 0.0)
+    if s.emit_count_mode == 'TOTAL':
+        wanted = g.math('DIVIDE', P('emit_total'), g.math('MAXIMUM', g.math('ADD', g.math('SUBTRACT', P('emit_end'), P('emit_start')), 1.0), 1.0))
+        wanted = g.math('MULTIPLY', wanted, window)
+    elif s.emit_count_mode == 'PULSE':
+        beat = g.math('LESS_THAN', g.math('FLOORED_MODULO', g.math('SUBTRACT', ctx.frame, P('emit_start')), g.math('MAXIMUM', P('emit_pulse'), 1.0)), 0.5)
+        wanted = g.math('MULTIPLY', g.math('MULTIPLY', P('emit_total'), beat), window)
+    elif s.emit_count_mode == 'BURST':
+        wanted = g.math('MULTIPLY', P('emit_total'), g.math('LESS_THAN', g.math('ABSOLUTE', g.math('SUBTRACT', ctx.frame, P('emit_start'))), 0.5))
+    else:
+        steady = g.math('DIVIDE', P('emit_max'), g.math('MAXIMUM', g.math('MULTIPLY', P('emit_life'), g.math('ADD', 1.0, P('emit_life_random'))), 1e-3))
+        wanted = g.math('MULTIPLY', g.math('MULTIPLY', g.math('MINIMUM', P('emit_rate'), steady), ctx.dt), window)
+    seed = g.math('ADD', ctx.frame, g.math('MULTIPLY', P('emit_seed'), 7919.0))
+    births = None
+    color_src = None
+    all_at_once = s.emit_count_mode in {'BURST', 'PULSE'}
+
     def each_prob(n):
-        # Grid / Each Vertex / Each Face: on a burst or pulse every element fires; at a rate each one
-        # fires with the share that gives the wanted count.
-        if all_at_once:return g.math('GREATER_THAN',wanted,0.5)
-        return g.math('DIVIDE',wanted,g.math('MAXIMUM',n,1.0))
-    if s.emit_from=='OBJECT':
+        if all_at_once:
+            return g.math('GREATER_THAN', wanted, 0.5)
+        return g.math('DIVIDE', wanted, g.math('MAXIMUM', n, 1.0))
+
+    if s.emit_from == 'OBJECT':
         if s.emit_source:
-            info=obj_info(s.emit_source,'Emission source')
-            real=g.node('GeometryNodeRealizeInstances');g.feed(real.inputs[0],geometry_of(info));src=real.outputs[0]
-            spos=to_local(g.node('GeometryNodeInputPosition').outputs[0])
-            mask=blend_stack(g,obj,0,spos) if s.effects and s.effects[0].fields else 1.0
+            info = ctx.obj_info(s.emit_source, 'Emission source')
+            real = g.node('GeometryNodeRealizeInstances')
+            g.feed(real.inputs[0], ctx.geometry_of(info))
+            src = real.outputs[0]
+            spos = ctx.to_local(g.node('GeometryNodeInputPosition').outputs[0])
+            mask = blend_stack(g, obj, 0, spos) if s.effects and s.effects[0].fields else 1.0
             if s.emit_map.strip():
-                m=g.node('GeometryNodeInputNamedAttribute','Birth map',data_type='FLOAT');m.inputs['Name'].default_value=s.emit_map.strip()
-                mask=g.math('MULTIPLY',mask,g.clamp(m.outputs['Attribute']))
-            inherit=s.emit_color_mode=='INHERIT'
+                m = g.node('GeometryNodeInputNamedAttribute', 'Birth map', data_type='FLOAT')
+                m.inputs['Name'].default_value = s.emit_map.strip()
+                mask = g.math('MULTIPLY', mask, g.clamp(m.outputs['Attribute']))
+            inherit = s.emit_color_mode == 'INHERIT'
             if inherit:
                 if s.emit_color_image is not None:
-                    tex=g.node('GeometryNodeImageTexture','Inherit texture');tex.inputs['Image'].default_value=s.emit_color_image
-                    g.feed(tex.inputs['Vector'],read(g,s.emit_uv or 'UVMap','FLOAT_VECTOR'));src_col=tex.outputs['Color']
-                else:src_col=read(g,s.emit_color_attr.strip() or 'Color','FLOAT_COLOR')
-            if s.emit_mode=='SURFACE':
-                face_area=g.node('GeometryNodeInputMeshFaceArea').outputs[0]
-                area=g.node('GeometryNodeAttributeStatistic','Source area',data_type='FLOAT',domain='FACE')
-                g.feed(area.inputs['Geometry'],src);g.feed(area.inputs['Attribute'],face_area)
-                active=g.node('GeometryNodeAttributeStatistic','Active area',data_type='FLOAT',domain='FACE')
-                g.feed(active.inputs['Geometry'],src);g.feed(active.inputs['Attribute'],g.math('MULTIPLY',face_area,mask))
-                floor=g.math('MAXIMUM',g.math('MULTIPLY',area.outputs['Sum'],0.02),1e-6)
-                # Scatter evenly, then keep each point with the mask's value AT that point. Masking per
-                # face instead would smear Fields across long faces (a cylinder's sides span its length).
-                density=g.math('DIVIDE',g.math('MULTIPLY',wanted,g.math('GREATER_THAN',room,0.5)),g.math('MAXIMUM',active.outputs['Sum'],floor))
-                dist=g.node('GeometryNodeDistributePointsOnFaces','Births',distribute_method='RANDOM')
-                g.feed(dist.inputs['Mesh'],src);g.feed(dist.inputs['Density'],density);g.feed(dist.inputs['Seed'],seed)
-                raw=dist.outputs['Points'];raw_normal=dist.outputs['Normal']
-                if isinstance(mask,bpy.types.NodeSocket):
-                    keep=rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,77.0),label='Mask test')
-                    raw=delete(g,raw,g.math('GREATER_THAN',keep,g.clamp(mask)))
-                raw_col=src_col if inherit else None
-            elif s.emit_mode=='VOLUME':
-                # Inside: points in the mesh's volume. Its size comes from the divergence theorem over
-                # the triangles, so the count matches the rate.
-                tri=g.node('GeometryNodeTriangulate');g.feed(tri.inputs[0],src)
-                fa=g.node('GeometryNodeInputMeshFaceArea').outputs[0]
-                vol=g.node('GeometryNodeAttributeStatistic','Mesh volume',data_type='FLOAT',domain='FACE');g.feed(vol.inputs['Geometry'],tri.outputs[0])
-                g.feed(vol.inputs['Attribute'],g.math('MULTIPLY',g.vector('DOT_PRODUCT',g.node('GeometryNodeInputPosition').outputs[0],g.node('GeometryNodeInputNormal').outputs[0]),g.math('DIVIDE',fa,3.0)))
-                mv=g.node('GeometryNodeMeshToVolume','Inside');g.feed(mv.inputs['Mesh'],src)
-                if 'Resolution Mode' in mv.inputs:mv.inputs['Resolution Mode'].default_value='Amount'
-                dv=g.node('GeometryNodeDistributePointsInVolume','Births inside');g.feed(dv.inputs['Volume'],mv.outputs[0])
-                g.feed(dv.inputs['Density'],g.math('DIVIDE',g.math('MULTIPLY',wanted,g.math('GREATER_THAN',room,0.5)),g.math('MAXIMUM',g.math('ABSOLUTE',vol.outputs['Sum']),1e-6)))
-                g.feed(dv.inputs['Seed'],seed)
-                raw=dv.outputs['Points']
-                if isinstance(mask,bpy.types.NodeSocket):
-                    keep=rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,77.0),label='Mask test')
-                    raw=delete(g,raw,g.math('GREATER_THAN',keep,g.clamp(mask)))
-                raw_normal=unit_random(g,seed,g.node('GeometryNodeInputIndex').outputs[0],91)
+                    tex = g.node('GeometryNodeImageTexture', 'Inherit texture')
+                    tex.inputs['Image'].default_value = s.emit_color_image
+                    g.feed(tex.inputs['Vector'], read(g, s.emit_uv or 'UVMap', 'FLOAT_VECTOR'))
+                    src_col = tex.outputs['Color']
+                else:
+                    src_col = read(g, s.emit_color_attr.strip() or 'Color', 'FLOAT_COLOR')
+            if s.emit_mode == 'SURFACE':
+                face_area = g.node('GeometryNodeInputMeshFaceArea').outputs[0]
+                area = g.node('GeometryNodeAttributeStatistic', 'Source area', data_type='FLOAT', domain='FACE')
+                g.feed(area.inputs['Geometry'], src)
+                g.feed(area.inputs['Attribute'], face_area)
+                active = g.node('GeometryNodeAttributeStatistic', 'Active area', data_type='FLOAT', domain='FACE')
+                g.feed(active.inputs['Geometry'], src)
+                g.feed(active.inputs['Attribute'], g.math('MULTIPLY', face_area, mask))
+                floor = g.math('MAXIMUM', g.math('MULTIPLY', area.outputs['Sum'], 0.02), 1e-6)
+                density = g.math('DIVIDE', g.math('MULTIPLY', wanted, g.math('GREATER_THAN', room, 0.5)), g.math('MAXIMUM', active.outputs['Sum'], floor))
+                dist = g.node('GeometryNodeDistributePointsOnFaces', 'Births', distribute_method='RANDOM')
+                g.feed(dist.inputs['Mesh'], src)
+                g.feed(dist.inputs['Density'], density)
+                g.feed(dist.inputs['Seed'], seed)
+                raw = dist.outputs['Points']
+                raw_normal = dist.outputs['Normal']
+                if isinstance(mask, bpy.types.NodeSocket):
+                    keep = rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 77.0), label='Mask test')
+                    raw = delete(g, raw, g.math('GREATER_THAN', keep, g.clamp(mask)))
+                raw_col = src_col if inherit else None
+            elif s.emit_mode == 'VOLUME':
+                tri = g.node('GeometryNodeTriangulate')
+                g.feed(tri.inputs[0], src)
+                fa = g.node('GeometryNodeInputMeshFaceArea').outputs[0]
+                vol = g.node('GeometryNodeAttributeStatistic', 'Mesh volume', data_type='FLOAT', domain='FACE')
+                g.feed(vol.inputs['Geometry'], tri.outputs[0])
+                g.feed(vol.inputs['Attribute'], g.math('MULTIPLY', g.vector('DOT_PRODUCT', g.node('GeometryNodeInputPosition').outputs[0], g.node('GeometryNodeInputNormal').outputs[0]), g.math('DIVIDE', fa, 3.0)))
+                mv = g.node('GeometryNodeMeshToVolume', 'Inside')
+                g.feed(mv.inputs['Mesh'], src)
+                if 'Resolution Mode' in mv.inputs:
+                    mv.inputs['Resolution Mode'].default_value = 'Amount'
+                dv = g.node('GeometryNodeDistributePointsInVolume', 'Births inside')
+                g.feed(dv.inputs['Volume'], mv.outputs[0])
+                g.feed(dv.inputs['Density'], g.math('DIVIDE', g.math('MULTIPLY', wanted, g.math('GREATER_THAN', room, 0.5)), g.math('MAXIMUM', g.math('ABSOLUTE', vol.outputs['Sum']), 1e-6)))
+                g.feed(dv.inputs['Seed'], seed)
+                raw = dv.outputs['Points']
+                if isinstance(mask, bpy.types.NodeSocket):
+                    keep = rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 77.0), label='Mask test')
+                    raw = delete(g, raw, g.math('GREATER_THAN', keep, g.clamp(mask)))
+                raw_normal = unit_random(g, seed, g.node('GeometryNodeInputIndex').outputs[0], 91)
                 if inherit:
-                    sn=g.node('GeometryNodeSampleNearestSurface','Inside colour',data_type='FLOAT_COLOR');g.feed(sn.inputs['Mesh'],src)
-                    g.feed(sock(sn,'Value','RGBA'),src_col);raw_col=sock(sn,'Value','RGBA',out=True)
-                else:raw_col=None
-            elif s.emit_mode in {'EACH_VERT','EACH_FACE'}:
-                faces=s.emit_mode=='EACH_FACE'
-                cap=g.node('GeometryNodeCaptureAttribute','Element normal',domain='FACE' if faces else 'POINT');cap.capture_items.new('VECTOR','Normal');cap.capture_items.new('FLOAT','Mask')
-                if inherit:cap.capture_items.new('RGBA','Color')
-                g.feed(cap.inputs['Geometry'],src);g.feed(cap.inputs['Normal'],g.node('GeometryNodeInputNormal').outputs[0]);g.feed(cap.inputs['Mask'],mask)
-                if inherit:g.feed(cap.inputs['Color'],src_col)
-                mp=g.node('GeometryNodeMeshToPoints',mode='FACES' if faces else 'VERTICES');g.feed(mp.inputs['Mesh'],cap.outputs['Geometry'])
-                pts=mp.outputs[0]
+                    sn = g.node('GeometryNodeSampleNearestSurface', 'Inside colour', data_type='FLOAT_COLOR')
+                    g.feed(sn.inputs['Mesh'], src)
+                    g.feed(sock(sn, 'Value', 'RGBA'), src_col)
+                    raw_col = sock(sn, 'Value', 'RGBA', out=True)
+                else:
+                    raw_col = None
+            elif s.emit_mode in {'EACH_VERT', 'EACH_FACE'}:
+                faces = s.emit_mode == 'EACH_FACE'
+                cap = g.node('GeometryNodeCaptureAttribute', 'Element normal', domain='FACE' if faces else 'POINT')
+                cap.capture_items.new('VECTOR', 'Normal')
+                cap.capture_items.new('FLOAT', 'Mask')
+                if inherit:
+                    cap.capture_items.new('RGBA', 'Color')
+                g.feed(cap.inputs['Geometry'], src)
+                g.feed(cap.inputs['Normal'], g.node('GeometryNodeInputNormal').outputs[0])
+                g.feed(cap.inputs['Mask'], mask)
+                if inherit:
+                    g.feed(cap.inputs['Color'], src_col)
+                mp = g.node('GeometryNodeMeshToPoints', mode='FACES' if faces else 'VERTICES')
+                g.feed(mp.inputs['Mesh'], cap.outputs['Geometry'])
+                pts = mp.outputs[0]
                 if not faces:
-                    cpn=g.node('GeometryNodeCurveToPoints',mode='EVALUATED');g.feed(cpn.inputs['Curve'],cap.outputs['Geometry'])
-                    sep=g.node('GeometryNodeSeparateComponents');g.feed(sep.inputs[0],cap.outputs['Geometry'])
-                    pts=join(g,pts,cpn.outputs['Points'],sep.outputs['Point Cloud'])
-                pick=rand(g,'FLOAT',0.0,1.0,seed,label='Birth chance')
-                raw=delete(g,pts,g.math('GREATER_THAN',pick,g.math('MULTIPLY',each_prob(count(g,pts)),cap.outputs['Mask'])))
-                raw_normal=cap.outputs['Normal'];raw_col=cap.outputs['Color'] if inherit else None
+                    cpn = g.node('GeometryNodeCurveToPoints', mode='EVALUATED')
+                    g.feed(cpn.inputs['Curve'], cap.outputs['Geometry'])
+                    sep = g.node('GeometryNodeSeparateComponents')
+                    g.feed(sep.inputs[0], cap.outputs['Geometry'])
+                    pts = join(g, pts, cpn.outputs['Points'], sep.outputs['Point Cloud'])
+                pick = rand(g, 'FLOAT', 0.0, 1.0, seed, label='Birth chance')
+                raw = delete(g, pts, g.math('GREATER_THAN', pick, g.math('MULTIPLY', each_prob(count(g, pts)), cap.outputs['Mask'])))
+                raw_normal = cap.outputs['Normal']
+                raw_col = cap.outputs['Color'] if inherit else None
             else:
-                cap=g.node('GeometryNodeCaptureAttribute','Point normal',domain='POINT');cap.capture_items.new('VECTOR','Normal')
-                cap.capture_items.new('FLOAT','Mask')
-                if inherit:cap.capture_items.new('RGBA','Color')
-                g.feed(cap.inputs['Geometry'],src);g.feed(cap.inputs['Normal'],g.node('GeometryNodeInputNormal').outputs[0]);g.feed(cap.inputs['Mask'],mask)
-                if inherit:g.feed(cap.inputs['Color'],src_col)
-                mp=g.node('GeometryNodeMeshToPoints',mode='VERTICES');g.feed(mp.inputs['Mesh'],cap.outputs['Geometry'])
-                cpn=g.node('GeometryNodeCurveToPoints',mode='EVALUATED');g.feed(cpn.inputs['Curve'],cap.outputs['Geometry'])
-                sep=g.node('GeometryNodeSeparateComponents');g.feed(sep.inputs[0],cap.outputs['Geometry'])
-                pts=join(g,mp.outputs[0],cpn.outputs['Points'],sep.outputs['Point Cloud'])
-                act=g.node('GeometryNodeAttributeStatistic','Active points',data_type='FLOAT',domain='POINT');g.feed(act.inputs['Geometry'],pts);g.feed(act.inputs['Attribute'],cap.outputs['Mask'])
-                prob=g.math('MULTIPLY',g.math('DIVIDE',wanted,g.math('MAXIMUM',act.outputs['Sum'],g.math('MAXIMUM',g.math('MULTIPLY',count(g,pts),0.02),1.0))),cap.outputs['Mask'])
-                pick=rand(g,'FLOAT',0.0,1.0,seed,label='Birth chance')
-                raw=delete(g,pts,g.math('GREATER_THAN',pick,prob))
-                raw_normal=cap.outputs['Normal'];raw_col=cap.outputs['Color'] if inherit else None
-            # Fresh points: births carry only what particles need, never the source's attributes.
-            n=g.node('GeometryNodePoints','Births');g.feed(n.inputs['Count'],g.math('MINIMUM',count(g,raw),room))
-            idx=g.node('GeometryNodeInputIndex').outputs[0]
-            g.feed(n.inputs['Position'],sample_index(g,raw,g.node('GeometryNodeInputPosition').outputs[0],idx))
-            births=n.outputs[0];normal=g.vector('NORMALIZE',sample_index(g,raw,raw_normal,idx))
-            if raw_col is not None:color_src=sample_index(g,raw,raw_col,idx,'FLOAT_COLOR')
-    elif s.emit_from=='GRID':
-        nx,ny,nz=(max(1,int(c)) for c in s.emit_grid)
-        n=g.node('GeometryNodePoints','Grid');n.inputs['Count'].default_value=nx*ny*nz
-        idx=g.node('GeometryNodeInputIndex').outputs[0]
-        ix=g.math('FLOORED_MODULO',idx,float(nx));iy=g.math('FLOORED_MODULO',g.math('FLOOR',g.math('DIVIDE',idx,float(nx))),float(ny))
-        iz=g.math('FLOOR',g.math('DIVIDE',idx,float(nx*ny)))
-        if s.emit_grid_hex:ix=g.math('ADD',ix,g.math('MULTIPLY',g.math('FLOORED_MODULO',g.math('ADD',iy,iz),2.0),0.5))
-        def unit(i,cnt):return g.math('SUBTRACT',g.math('DIVIDE',i,float(cnt-1)),0.5) if cnt>1 else 0.0
-        lp=g.vector('MULTIPLY',combine(g,unit(ix,nx),unit(iy,ny),unit(iz,nz)),g.driven_vector(obj,'sf.emit_box'))
-        g.feed(n.inputs['Position'],to_world(lp) if world else lp)
-        pick=rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,103.0),idx,'Grid chance')
-        grid=delete(g,n.outputs[0],g.math('GREATER_THAN',pick,each_prob(float(nx*ny*nz))))
-        # Keep within Max Particles.
-        births=delete(g,grid,g.math('GREATER_THAN',g.node('GeometryNodeInputIndex').outputs[0],g.math('SUBTRACT',room,0.5)))
-        ln=(0.0,0.0,1.0);normal=g.vector('NORMALIZE',to_world_dir(ln)) if world else ln
+                cap = g.node('GeometryNodeCaptureAttribute', 'Point normal', domain='POINT')
+                cap.capture_items.new('VECTOR', 'Normal')
+                cap.capture_items.new('FLOAT', 'Mask')
+                if inherit:
+                    cap.capture_items.new('RGBA', 'Color')
+                g.feed(cap.inputs['Geometry'], src)
+                g.feed(cap.inputs['Normal'], g.node('GeometryNodeInputNormal').outputs[0])
+                g.feed(cap.inputs['Mask'], mask)
+                if inherit:
+                    g.feed(cap.inputs['Color'], src_col)
+                mp = g.node('GeometryNodeMeshToPoints', mode='VERTICES')
+                g.feed(mp.inputs['Mesh'], cap.outputs['Geometry'])
+                cpn = g.node('GeometryNodeCurveToPoints', mode='EVALUATED')
+                g.feed(cpn.inputs['Curve'], cap.outputs['Geometry'])
+                sep = g.node('GeometryNodeSeparateComponents')
+                g.feed(sep.inputs[0], cap.outputs['Geometry'])
+                pts = join(g, mp.outputs[0], cpn.outputs['Points'], sep.outputs['Point Cloud'])
+                act = g.node('GeometryNodeAttributeStatistic', 'Active points', data_type='FLOAT', domain='POINT')
+                g.feed(act.inputs['Geometry'], pts)
+                g.feed(act.inputs['Attribute'], cap.outputs['Mask'])
+                prob = g.math('MULTIPLY', g.math('DIVIDE', wanted, g.math('MAXIMUM', act.outputs['Sum'], g.math('MAXIMUM', g.math('MULTIPLY', count(g, pts), 0.02), 1.0))), cap.outputs['Mask'])
+                pick = rand(g, 'FLOAT', 0.0, 1.0, seed, label='Birth chance')
+                raw = delete(g, pts, g.math('GREATER_THAN', pick, prob))
+                raw_normal = cap.outputs['Normal']
+                raw_col = cap.outputs['Color'] if inherit else None
+            n = g.node('GeometryNodePoints', 'Births')
+            g.feed(n.inputs['Count'], g.math('MINIMUM', count(g, raw), room))
+            idx = g.node('GeometryNodeInputIndex').outputs[0]
+            g.feed(n.inputs['Position'], sample_index(g, raw, g.node('GeometryNodeInputPosition').outputs[0], idx))
+            births = n.outputs[0]
+            normal = g.vector('NORMALIZE', sample_index(g, raw, raw_normal, idx))
+            if raw_col is not None:
+                color_src = sample_index(g, raw, raw_col, idx, 'FLOAT_COLOR')
+    elif s.emit_from == 'GRID':
+        nx, ny, nz = (max(1, int(c)) for c in s.emit_grid)
+        n = g.node('GeometryNodePoints', 'Grid')
+        n.inputs['Count'].default_value = nx * ny * nz
+        idx = g.node('GeometryNodeInputIndex').outputs[0]
+        ix = g.math('FLOORED_MODULO', idx, float(nx))
+        iy = g.math('FLOORED_MODULO', g.math('FLOOR', g.math('DIVIDE', idx, float(nx))), float(ny))
+        iz = g.math('FLOOR', g.math('DIVIDE', idx, float(nx * ny)))
+        if s.emit_grid_hex:
+            ix = g.math('ADD', ix, g.math('MULTIPLY', g.math('FLOORED_MODULO', g.math('ADD', iy, iz), 2.0), 0.5))
+        unit = lambda i, cnt: g.math('SUBTRACT', g.math('DIVIDE', i, float(cnt - 1)), 0.5) if cnt > 1 else 0.0
+        lp = g.vector('MULTIPLY', combine(g, unit(ix, nx), unit(iy, ny), unit(iz, nz)), g.driven_vector(obj, 'sf.emit_box'))
+        g.feed(n.inputs['Position'], ctx.to_world(lp) if ctx.world else lp)
+        pick = rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 103.0), idx, 'Grid chance')
+        grid = delete(g, n.outputs[0], g.math('GREATER_THAN', pick, each_prob(float(nx * ny * nz))))
+        births = delete(g, grid, g.math('GREATER_THAN', g.node('GeometryNodeInputIndex').outputs[0], g.math('SUBTRACT', room, 0.5)))
+        ln = (0.0, 0.0, 1.0)
+        normal = g.vector('NORMALIZE', ctx.to_world_dir(ln)) if ctx.world else ln
     else:
-        r0=rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,101.0),frame,'Fraction')
-        n=g.node('GeometryNodePoints','Births');g.feed(n.inputs['Count'],g.math('FLOOR',g.math('MINIMUM',g.math('ADD',wanted,r0),room)))
-        idx=g.node('GeometryNodeInputIndex').outputs[0]
-        u=rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,11.0),idx);vv=rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,12.0),idx)
-        R=P('emit_radius');inner=P('emit_inner')
-        if s.emit_from=='DISC':
-            rr=g.math('MULTIPLY',R,g.math('SQRT',mix(g,g.math('MULTIPLY',inner,inner),1.0,u)))
-            a=g.math('MULTIPLY',vv,6.2831853)
-            lp=combine(g,g.math('MULTIPLY',rr,g.math('COSINE',a)),g.math('MULTIPLY',rr,g.math('SINE',a)),0.0);ln=(0.0,0.0,1.0)
-        elif s.emit_from=='SPHERE':
-            d=unit_random(g,seed,idx,21)
-            i3=g.math('MULTIPLY',g.math('MULTIPLY',inner,inner),inner)
-            shell=g.math('POWER',mix(g,i3,1.0,u),1.0/3.0)
-            rs=mix(g,1.0,shell,P('emit_volume'))
-            lp=g.vector('SCALE',d,g.math('MULTIPLY',R,rs));ln=d
-        elif s.emit_from=='RECT':
-            lp=g.vector('MULTIPLY',rand(g,'FLOAT_VECTOR',(-0.5,-0.5,0.0),(0.5,0.5,0.0),g.math('ADD',seed,33.0),idx),g.driven_vector(obj,'sf.emit_box'));ln=(0.0,0.0,1.0)
-        elif s.emit_from=='BOX':
-            lp=g.vector('MULTIPLY',rand(g,'FLOAT_VECTOR',(-0.5,-0.5,-0.5),(0.5,0.5,0.5),g.math('ADD',seed,31.0),idx),g.driven_vector(obj,'sf.emit_box'));ln=(0.0,0.0,1.0)
-        else:  # POINT
-            lp=(0.0,0.0,0.0);ln=unit_random(g,seed,idx,41)
-        g.feed(n.inputs['Position'],to_world(lp) if world else lp)
-        births=n.outputs[0];normal=g.vector('NORMALIZE',to_world_dir(ln)) if world else ln
-    if births is not None:
-        idx=g.node('GeometryNodeInputIndex').outputs[0]
-        bpos=g.node('GeometryNodeInputPosition').outputs[0]
-        dm=s.emit_direction
-        if dm=='AXIS':d0=g.vector('NORMALIZE',to_world_dir(g.driven_vector(obj,'sf.emit_axis')) if world else g.driven_vector(obj,'sf.emit_axis'))
-        elif dm=='OUTWARD':d0=g.vector('NORMALIZE',g.vector('SUBTRACT',bpos,origin))
-        elif dm=='RANDOM':d0=unit_random(g,seed,idx,51)
-        else:d0=normal
-        # Cone spread around the direction, uniform over the cone's solid angle.
-        rv=unit_random(g,seed,idx,61)
-        perp=g.vector('NORMALIZE',g.vector('SUBTRACT',rv,g.vector('SCALE',d0,g.vector('DOT_PRODUCT',rv,d0))))
-        ang=g.math('MULTIPLY',P('emit_spread'),g.math('SQRT',rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,63.0),idx)))
-        direction=g.vector('ADD',g.vector('SCALE',d0,g.math('COSINE',ang)),g.vector('SCALE',perp,g.math('SINE',ang)))
-        speed=g.math('ADD',P('emit_speed'),g.math('MULTIPLY',rand(g,'FLOAT',-1.0,1.0,g.math('ADD',seed,1.0),idx),P('emit_speed_random')))
-        smooth=em_vel is not None and s.emit_smooth
-        if smooth:
-            # Born a random moment ago inside this frame. Blend last frame's transform toward this one's
-            # (position, rotation and scale) to that moment: `delta` takes a birth made with this frame's
-            # transform to where and which way it would have been made then.
-            ago=g.math('MULTIPLY',rand(g,'FLOAT',0.0,1.0,g.math('ADD',seed,6.0),idx,'Birth moment'),dt)
-            t=g.math('SUBTRACT',1.0,g.math('DIVIDE',ago,g.math('MAXIMUM',dt,1e-6)))
-            def parts(m,label):
-                n=g.node('FunctionNodeSeparateTransform',label);g.feed(n.inputs[0],m);return n.outputs
-            a_,b_=parts(M_prev,'Last frame'),parts(M,'This frame')
-            rm=g.node('ShaderNodeMix','Rotation then',data_type='ROTATION')
-            g.feed(sock(rm,'Factor','VALUE'),t);g.feed(sock(rm,'A','ROTATION'),a_['Rotation']);g.feed(sock(rm,'B','ROTATION'),b_['Rotation'])
-            ct=g.node('FunctionNodeCombineTransform','Transform then')
-            g.feed(ct.inputs['Translation'],vmix(g,a_['Translation'],b_['Translation'],t))
-            g.feed(ct.inputs['Rotation'],sock(rm,'Result','ROTATION',out=True))
-            g.feed(ct.inputs['Scale'],vmix(g,a_['Scale'],b_['Scale'],t))
-            mm=g.node('FunctionNodeMatrixMultiply','Then from now');g.feed(mm.inputs[0],ct.outputs[0]);g.feed(mm.inputs[1],Minv);delta=mm.outputs[0]
-            td=g.node('FunctionNodeTransformDirection','Launch direction then');g.feed(td.inputs[0],direction);g.feed(td.inputs[1],delta)
-            direction=g.vector('NORMALIZE',td.outputs[0])
-        bvel=g.vector('SCALE',direction,speed)
-        if em_vel is not None:bvel=g.vector('ADD',bvel,g.vector('SCALE',em_vel,P('emit_inherit','v/100')))
-        b=store(g,births,'velocity',bvel,'FLOAT_VECTOR')
-        if smooth:
-            tp=g.node('FunctionNodeTransformPoint','Birth point then');g.feed(tp.inputs[0],g.node('GeometryNodeInputPosition').outputs[0]);g.feed(tp.inputs[1],delta)
-            sp=g.node('GeometryNodeSetPosition','Smooth births');g.feed(sp.inputs['Geometry'],b)
-            g.feed(sp.inputs['Position'],g.vector('ADD',tp.outputs[0],g.vector('SCALE',read(g,'velocity','FLOAT_VECTOR'),ago)));b=sp.outputs[0]
-            b=store(g,b,'sf_age',ago)
-        else:b=store(g,b,'sf_age',0.0)
-        lv=rand(g,'FLOAT',-1.0,1.0,g.math('ADD',seed,2.0),idx,'Life jitter')
-        b=store(g,b,'sf_life',g.math('MULTIPLY',P('emit_life'),g.math('ADD',1.0,g.math('MULTIPLY',lv,P('emit_life_random')))))
-        sv=rand(g,'FLOAT',-1.0,1.0,g.math('ADD',seed,3.0),idx,'Size jitter')
-        b=store(g,b,'sf_size',g.math('MULTIPLY',P('emit_size'),g.math('ADD',1.0,g.math('MULTIPLY',sv,P('emit_size_random')))))
-        # Stored as weight - 1, so particles from older files (no attribute: 0) weigh 1.
-        mv=rand(g,'FLOAT',-1.0,1.0,g.math('ADD',seed,8.0),idx,'Weight jitter')
-        b=store(g,b,'sf_mass1',g.math('SUBTRACT',g.math('MULTIPLY',P('emit_mass'),g.math('ADD',1.0,g.math('MULTIPLY',mv,g.math('MULTIPLY',P('emit_mass_random'),0.95)))),1.0))
-        b=store(g,b,'sf_spin',g.vector('SCALE',rand(g,'FLOAT_VECTOR',(0,0,0),(6.2832,6.2832,6.2832),g.math('ADD',seed,4.0),idx,'Rotation'),P('emit_rot_random')),'FLOAT_VECTOR')
-        b=store(g,b,'sf_id',iadd(next_id,idx,'Particle ID'),'INT')
-        b=store(g,b,'sf_group',g.math('LESS_THAN',rand(g,'FLOAT',0.0,1.0,4242,read(g,'sf_id','INT'),'Group pick'),P('emit_group_b')))
-        size=g.node('GeometryNodeAttributeDomainSize','Births',component='POINTCLOUD');g.feed(size.inputs[0],births)
-        next_id=iadd(next_id,size.outputs['Point Count'],'Next ID after births')
-        if s.emit_color_mode=='SINGLE':b=store(g,b,'sf_color',g.driven_vector(obj,'sf.emit_color'),'FLOAT_COLOR')
-        elif color_src is not None:b=store(g,b,'sf_color',color_src,'FLOAT_COLOR')
-        # Follow Geometry (Form Shape) places its particles the moment they are born.
-        for start,on in starts:
-            sp=g.node('GeometryNodeSetPosition','Start on the shape');g.feed(sp.inputs['Geometry'],b);g.feed(sp.inputs['Selection'],on);g.feed(sp.inputs['Position'],start);b=sp.outputs[0]
-            b=store(g,b,'velocity',g.vector('SCALE',read(g,'velocity','FLOAT_VECTOR'),g.math('SUBTRACT',1.0,on)),'FLOAT_VECTOR')
-        state=join(g,alive,b)
-    else:state=alive
-    g.feed(sim_out.inputs['Geometry'],state)
-    if s.emit_trail:
-        # Trail history: every frame, a copy of each particle's point is added with age 0; older
-        # copies age by a frame and drop off after Trail Length. Kept in the simulation, so trails
-        # follow every modifier, collision and smooth birth, and bake with the particles.
-        sim_out.state_items.new('GEOMETRY','Trails')
-        aged=store(g,sim_in.outputs['Trails'],'sf_tage',g.math('ADD',read(g,'sf_tage'),1.0))
-        aged=delete(g,aged,g.math('GREATER_THAN',read(g,'sf_tage'),g.math('SUBTRACT',P('emit_trail_length'),0.5)))
-        g.feed(sim_out.inputs['Trails'],join(g,aged,store(g,state,'sf_tage',0.0)))
-    g.feed(sim_out.inputs['Next ID'],next_id)
-    if world:
-        g.feed(sim_out.inputs['Emitter location'],origin);sim_out.inputs['Emitter seen'].default_value=1;g.feed(sim_out.inputs['Emitter transform'],M)
-    parts=sim_out.outputs['Geometry']
+        r0 = rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 101.0), ctx.frame, 'Fraction')
+        n = g.node('GeometryNodePoints', 'Births')
+        g.feed(n.inputs['Count'], g.math('FLOOR', g.math('MINIMUM', g.math('ADD', wanted, r0), room)))
+        idx = g.node('GeometryNodeInputIndex').outputs[0]
+        u = rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 11.0), idx)
+        vv = rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 12.0), idx)
+        R = P('emit_radius')
+        inner = P('emit_inner')
+        if s.emit_from == 'DISC':
+            rr = g.math('MULTIPLY', R, g.math('SQRT', mix(g, g.math('MULTIPLY', inner, inner), 1.0, u)))
+            a = g.math('MULTIPLY', vv, 6.2831853)
+            lp = combine(g, g.math('MULTIPLY', rr, g.math('COSINE', a)), g.math('MULTIPLY', rr, g.math('SINE', a)), 0.0)
+            ln = (0.0, 0.0, 1.0)
+        elif s.emit_from == 'SPHERE':
+            d = unit_random(g, seed, idx, 21)
+            i3 = g.math('MULTIPLY', g.math('MULTIPLY', inner, inner), inner)
+            shell = g.math('POWER', mix(g, i3, 1.0, u), 1.0 / 3.0)
+            rs = mix(g, 1.0, shell, P('emit_volume'))
+            lp = g.vector('SCALE', d, g.math('MULTIPLY', R, rs))
+            ln = d
+        elif s.emit_from == 'RECT':
+            lp = g.vector('MULTIPLY', rand(g, 'FLOAT_VECTOR', (-0.5, -0.5, 0.0), (0.5, 0.5, 0.0), g.math('ADD', seed, 33.0), idx), g.driven_vector(obj, 'sf.emit_box'))
+            ln = (0.0, 0.0, 1.0)
+        elif s.emit_from == 'BOX':
+            lp = g.vector('MULTIPLY', rand(g, 'FLOAT_VECTOR', (-0.5, -0.5, -0.5), (0.5, 0.5, 0.5), g.math('ADD', seed, 31.0), idx), g.driven_vector(obj, 'sf.emit_box'))
+            ln = (0.0, 0.0, 1.0)
+        else:
+            lp = (0.0, 0.0, 0.0)
+            ln = unit_random(g, seed, idx, 41)
+        g.feed(n.inputs['Position'], ctx.to_world(lp) if ctx.world else lp)
+        births = n.outputs[0]
+        normal = g.vector('NORMALIZE', ctx.to_world_dir(ln)) if ctx.world else ln
 
-    # ---- look (after the simulation: costs nothing to change, never resets the cache) ----
-    lid=read(g,'sf_id','INT')
-    show=g.math('LESS_THAN',rand(g,'FLOAT',0.0,1.0,977,lid,'Viewport share'),P('emit_viewport','v/100'))
-    parts=delete(g,parts,g.math('MULTIPLY',g.node('GeometryNodeIsViewport').outputs[0],g.math('SUBTRACT',1.0,show)))
-    a=read(g,'sf_age');l=g.math('MAXIMUM',read(g,'sf_life'),1e-4)
-    life_t=g.clamp(g.math('DIVIDE',a,l))
-    grow=smoothstep(g,g.clamp(g.math('DIVIDE',a,g.math('MAXIMUM',P('emit_grow'),1e-4))))
-    grow=g.math('MAXIMUM',grow,g.math('LESS_THAN',P('emit_grow'),1e-4))
-    fade=smoothstep(g,g.clamp(g.math('DIVIDE',g.math('SUBTRACT',l,a),g.math('MAXIMUM',g.math('MULTIPLY',P('emit_shrink'),l),1e-4))))
-    fade=g.math('MAXIMUM',fade,g.math('LESS_THAN',P('emit_shrink'),1e-4))
-    scale=g.math('MULTIPLY',g.math('MULTIPLY',read(g,'sf_size'),grow),fade)
-    lvel=read(g,'velocity','FLOAT_VECTOR');speed=g.vector('LENGTH',lvel)
-    lp=to_local(g.node('GeometryNodeInputPosition').outputs[0])
-    has_color=s.emit_color_mode!='MATERIAL' or s.emit_opacity<0.999 or s.emit_fade>1e-4
-    color=read(g,'sf_color','FLOAT_COLOR') if has_color else (1.0,1.0,1.0,1.0)
-    rotation=read(g,'sf_spin','FLOAT_VECTOR');aligned=None
-    for i,layer,m,e in mods:
-        t=e.pmod
-        driver_of=lambda name,expr='v',m=m:g.scalar(m,'sf.effects[0].'+name,expr)
-        if t not in {'COLOR','SCALE','SPIN'}:continue
-        if t=='SPIN' and e.p_spin_mode!='ALIGN':continue
-        w=weight(m,i,lp)
-        if t=='SPIN':
-            al=g.node('FunctionNodeAlignRotationToVector','Align to motion',axis='Z',pivot_axis='AUTO')
-            g.feed(al.inputs['Rotation'],rotation if aligned is None else aligned);g.feed(al.inputs['Factor'],g.math('MULTIPLY',w,g.math('GREATER_THAN',speed,1e-4)));g.feed(al.inputs['Vector'],lvel)
-            aligned=al.outputs[0];continue
-        mode=e.p_color_mode if t=='COLOR' else e.p_scale_mode
-        strength=g.math('MULTIPLY',g.math('MULTIPLY',driver_of('strength'),driver_of('enabled')),g.scalar(obj,f'sf.effects[{i}].enabled'))
-        if mode=='LIFE':x=life_t
-        elif mode=='SPEED':x=g.clamp(g.math('DIVIDE',speed,driver_of('p_amount','max(v,0.0001)')))
-        elif mode=='RANDOM':x=rand(g,'FLOAT',0.0,1.0,313+i,lid,'Random pick')
-        else:x=w
-        factor=strength if mode=='FIELD' else w
-        if t=='COLOR':
-            has_color=True
-            if mode=='CONSTANT':target=g.driven_vector(m,'sf.effects[0].p_color')
-            else:
-                gn=g.node('GeometryNodeGroup','Colour ramp');gn.node_tree=ramp_group(e);g.feed(gn.inputs[0],x);target=gn.outputs[0]
-            color=cmix(g,color,target,factor)
-        else:
-            gn=g.node('GeometryNodeGroup','Scale curve');gn.node_tree=curve_group(e);g.feed(gn.inputs[0],x)
-            scale=g.math('MULTIPLY',scale,mix(g,1.0,gn.outputs[0],factor))
-    if aligned is not None:rotation=aligned
-    if has_color:
-        parts=store(g,parts,'sf_color',color,'FLOAT_COLOR')
-        parts=store(g,parts,'sf_glow',P('emit_glow'))
-        # Opacity, fading out over the last part of each particle's life.
-        fa=smoothstep(g,g.clamp(g.math('DIVIDE',g.math('SUBTRACT',l,a),g.math('MAXIMUM',g.math('MULTIPLY',P('emit_fade'),l),1e-4))))
-        fa=g.math('MAXIMUM',fa,g.math('LESS_THAN',P('emit_fade'),1e-4))
-        parts=store(g,parts,'sf_alpha',g.math('MULTIPLY',P('emit_opacity'),fa))
-    mat_for=lambda:color_material() if has_color else particle_material(s.emit_preset or None)
-    shape_kind='OBJECT' if (s.emit_instance or s.emit_collection is not None) else s.emit_shape
-    if shape_kind=='STREAK':
-        # Streaks: a sphere stretched along the motion, as long as the distance covered in Stretch seconds.
-        al=g.node('FunctionNodeAlignRotationToVector','Streak along motion',axis='Z',pivot_axis='AUTO');g.feed(al.inputs['Vector'],lvel)
-        g.feed(al.inputs['Factor'],g.math('GREATER_THAN',speed,1e-5));rotation=al.outputs[0]
-        long=g.math('ADD',scale,g.math('MULTIPLY',g.math('MULTIPLY',speed,P('emit_streak')),0.5))
-        scale=combine(g,scale,scale,long)
-    if shape_kind=='BLOB':
-        pv=g.node('GeometryNodePointsToVolume','Blobs');g.feed(pv.inputs['Points'],parts);g.feed(pv.inputs['Radius'],g.math('MULTIPLY',scale,P('emit_blob')))
-        pv.inputs['Resolution Mode'].default_value='Size';g.feed(pv.inputs['Voxel Size'],P('emit_blob_voxel','max(v,0.002)'))
-        vm=g.node('GeometryNodeVolumeToMesh','Blobby mesh');g.feed(vm.inputs['Volume'],pv.outputs[0])
-        blob=vm.outputs[0]
-        if has_color:
-            # Each vertex takes the colour of the nearest particle.
-            nn=g.node('GeometryNodeSampleNearest','Nearest particle',domain='POINT');g.feed(nn.inputs['Geometry'],parts);g.feed(nn.inputs['Sample Position'],g.node('GeometryNodeInputPosition').outputs[0])
-            for an,kd in (('sf_color','FLOAT_COLOR'),('sf_alpha','FLOAT'),('sf_glow','FLOAT')):blob=store(g,blob,an,sample_index(g,parts,read(g,an,kd),nn.outputs['Index'],kd),kd)
-        sm=g.node('GeometryNodeSetShadeSmooth');g.feed(sm.inputs['Geometry'],blob)
-        mat=g.node('GeometryNodeSetMaterial');g.feed(mat.inputs['Geometry'],sm.outputs[0]);mat.inputs['Material'].default_value=mat_for();result=mat.outputs[0]
-    elif s.emit_shape=='POINT' and not s.emit_instance and s.emit_collection is None:
-        rad=g.node('GeometryNodeSetPointRadius');g.feed(rad.inputs['Points'],parts);g.feed(rad.inputs['Radius'],scale);result=rad.outputs[0]
-        mat=g.node('GeometryNodeSetMaterial');g.feed(mat.inputs['Geometry'],result);mat.inputs['Material'].default_value=mat_for();result=mat.outputs[0]
+    if births is None:
+        return alive, next_id
+
+    idx = g.node('GeometryNodeInputIndex').outputs[0]
+    bpos = g.node('GeometryNodeInputPosition').outputs[0]
+    dm = s.emit_direction
+    if dm == 'AXIS':
+        d0 = g.vector('NORMALIZE', ctx.to_world_dir(g.driven_vector(obj, 'sf.emit_axis')) if ctx.world else g.driven_vector(obj, 'sf.emit_axis'))
+    elif dm == 'OUTWARD':
+        d0 = g.vector('NORMALIZE', g.vector('SUBTRACT', bpos, ctx.origin))
+    elif dm == 'RANDOM':
+        d0 = unit_random(g, seed, idx, 51)
     else:
-        inst=g.node('GeometryNodeInstanceOnPoints','Particle shape');g.feed(inst.inputs['Points'],parts)
-        if s.emit_collection is not None and not s.emit_instance:
-            ci=g.node('GeometryNodeCollectionInfo','Particle collection',transform_space='ORIGINAL');ci.inputs['Collection'].default_value=s.emit_collection
-            ci.inputs['Separate Children'].default_value=True;ci.inputs['Reset Children'].default_value=True
-            g.feed(inst.inputs['Instance'],ci.outputs[0]);inst.inputs['Pick Instance'].default_value=True
-            g.feed(inst.inputs['Instance Index'],rand(g,'INT',0,len(s.emit_collection.all_objects)-1 if s.emit_collection.all_objects else 0,5151,lid,'Which object'))
-        elif s.emit_instance:
-            oi=g.node('GeometryNodeObjectInfo','Particle object',transform_space='ORIGINAL');oi.inputs['Object'].default_value=s.emit_instance;oi.inputs['As Instance'].default_value=True
-            g.feed(inst.inputs['Instance'],oi.outputs['Geometry'])
+        d0 = normal
+    rv = unit_random(g, seed, idx, 61)
+    perp = g.vector('NORMALIZE', g.vector('SUBTRACT', rv, g.vector('SCALE', d0, g.vector('DOT_PRODUCT', rv, d0))))
+    ang = g.math('MULTIPLY', P('emit_spread'), g.math('SQRT', rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 63.0), idx)))
+    direction = g.vector('ADD', g.vector('SCALE', d0, g.math('COSINE', ang)), g.vector('SCALE', perp, g.math('SINE', ang)))
+    speed = g.math('ADD', P('emit_speed'), g.math('MULTIPLY', rand(g, 'FLOAT', -1.0, 1.0, g.math('ADD', seed, 1.0), idx), P('emit_speed_random')))
+    smooth = ctx.em_vel is not None and s.emit_smooth
+    if smooth:
+        ago = g.math('MULTIPLY', rand(g, 'FLOAT', 0.0, 1.0, g.math('ADD', seed, 6.0), idx, 'Birth moment'), ctx.dt)
+        t = g.math('SUBTRACT', 1.0, g.math('DIVIDE', ago, g.math('MAXIMUM', ctx.dt, 1e-6)))
+
+        def parts(m, label):
+            n = g.node('FunctionNodeSeparateTransform', label)
+            g.feed(n.inputs[0], m)
+            return n.outputs
+
+        a_, b_ = parts(ctx.M_prev, 'Last frame'), parts(ctx.M, 'This frame')
+        rm = g.node('ShaderNodeMix', 'Rotation then', data_type='ROTATION')
+        g.feed(sock(rm, 'Factor', 'VALUE'), t)
+        g.feed(sock(rm, 'A', 'ROTATION'), a_['Rotation'])
+        g.feed(sock(rm, 'B', 'ROTATION'), b_['Rotation'])
+        ct = g.node('FunctionNodeCombineTransform', 'Transform then')
+        g.feed(ct.inputs['Translation'], vmix(g, a_['Translation'], b_['Translation'], t))
+        g.feed(ct.inputs['Rotation'], sock(rm, 'Result', 'ROTATION', out=True))
+        g.feed(ct.inputs['Scale'], vmix(g, a_['Scale'], b_['Scale'], t))
+        mm = g.node('FunctionNodeMatrixMultiply', 'Then from now')
+        g.feed(mm.inputs[0], ct.outputs[0])
+        g.feed(mm.inputs[1], ctx.Minv)
+        delta = mm.outputs[0]
+        td = g.node('FunctionNodeTransformDirection', 'Launch direction then')
+        g.feed(td.inputs[0], direction)
+        g.feed(td.inputs[1], delta)
+        direction = g.vector('NORMALIZE', td.outputs[0])
+    bvel = g.vector('SCALE', direction, speed)
+    if ctx.em_vel is not None:
+        bvel = g.vector('ADD', bvel, g.vector('SCALE', ctx.em_vel, P('emit_inherit', 'v/100')))
+    b = store(g, births, 'velocity', bvel, 'FLOAT_VECTOR')
+    if smooth:
+        tp = g.node('FunctionNodeTransformPoint', 'Birth point then')
+        g.feed(tp.inputs[0], g.node('GeometryNodeInputPosition').outputs[0])
+        g.feed(tp.inputs[1], delta)
+        sp = g.node('GeometryNodeSetPosition', 'Smooth births')
+        g.feed(sp.inputs['Geometry'], b)
+        g.feed(sp.inputs['Position'], g.vector('ADD', tp.outputs[0], g.vector('SCALE', read(g, 'velocity', 'FLOAT_VECTOR'), ago)))
+        b = sp.outputs[0]
+        b = store(g, b, 'sf_age', ago)
+    else:
+        b = store(g, b, 'sf_age', 0.0)
+    lv = rand(g, 'FLOAT', -1.0, 1.0, g.math('ADD', seed, 2.0), idx, 'Life jitter')
+    b = store(g, b, 'sf_life', g.math('MULTIPLY', P('emit_life'), g.math('ADD', 1.0, g.math('MULTIPLY', lv, P('emit_life_random')))))
+    sv = rand(g, 'FLOAT', -1.0, 1.0, g.math('ADD', seed, 3.0), idx, 'Size jitter')
+    b = store(g, b, 'sf_size', g.math('MULTIPLY', P('emit_size'), g.math('ADD', 1.0, g.math('MULTIPLY', sv, P('emit_size_random')))))
+    mv = rand(g, 'FLOAT', -1.0, 1.0, g.math('ADD', seed, 8.0), idx, 'Weight jitter')
+    b = store(g, b, 'sf_mass1', g.math('SUBTRACT', g.math('MULTIPLY', P('emit_mass'), g.math('ADD', 1.0, g.math('MULTIPLY', mv, g.math('MULTIPLY', P('emit_mass_random'), 0.95)))), 1.0))
+    b = store(g, b, 'sf_spin', g.vector('SCALE', rand(g, 'FLOAT_VECTOR', (0, 0, 0), (6.2832, 6.2832, 6.2832), g.math('ADD', seed, 4.0), idx, 'Rotation'), P('emit_rot_random')), 'FLOAT_VECTOR')
+    b = store(g, b, 'sf_id', ctx.iadd(next_id, idx, 'Particle ID'), 'INT')
+    b = store(g, b, 'sf_group', g.math('LESS_THAN', rand(g, 'FLOAT', 0.0, 1.0, 4242, read(g, 'sf_id', 'INT'), 'Group pick'), P('emit_group_b')))
+    size = g.node('GeometryNodeAttributeDomainSize', 'Births', component='POINTCLOUD')
+    g.feed(size.inputs[0], births)
+    next_id = ctx.iadd(next_id, size.outputs['Point Count'], 'Next ID after births')
+    if s.emit_color_mode == 'SINGLE':
+        b = store(g, b, 'sf_color', g.driven_vector(obj, 'sf.emit_color'), 'FLOAT_COLOR')
+    elif color_src is not None:
+        b = store(g, b, 'sf_color', color_src, 'FLOAT_COLOR')
+    for start, on in starts:
+        sp = g.node('GeometryNodeSetPosition', 'Start on the shape')
+        g.feed(sp.inputs['Geometry'], b)
+        g.feed(sp.inputs['Selection'], on)
+        g.feed(sp.inputs['Position'], start)
+        b = sp.outputs[0]
+        b = store(g, b, 'velocity', g.vector('SCALE', read(g, 'velocity', 'FLOAT_VECTOR'), g.math('SUBTRACT', 1.0, on)), 'FLOAT_VECTOR')
+    return join(g, alive, b), next_id
+
+
+def _build_look(ctx, parts, sim_out, mods):
+    g, obj, s, P = ctx.g, ctx.obj, ctx.s, ctx.P
+    lid = read(g, 'sf_id', 'INT')
+    show = g.math('LESS_THAN', rand(g, 'FLOAT', 0.0, 1.0, 977, lid, 'Viewport share'), P('emit_viewport', 'v/100'))
+    parts = delete(g, parts, g.math('MULTIPLY', g.node('GeometryNodeIsViewport').outputs[0], g.math('SUBTRACT', 1.0, show)))
+    a = read(g, 'sf_age')
+    l = g.math('MAXIMUM', read(g, 'sf_life'), 1e-4)
+    life_t = g.clamp(g.math('DIVIDE', a, l))
+    grow = smoothstep(g, g.clamp(g.math('DIVIDE', a, g.math('MAXIMUM', P('emit_grow'), 1e-4))))
+    grow = g.math('MAXIMUM', grow, g.math('LESS_THAN', P('emit_grow'), 1e-4))
+    fade = smoothstep(g, g.clamp(g.math('DIVIDE', g.math('SUBTRACT', l, a), g.math('MAXIMUM', g.math('MULTIPLY', P('emit_shrink'), l), 1e-4))))
+    fade = g.math('MAXIMUM', fade, g.math('LESS_THAN', P('emit_shrink'), 1e-4))
+    scale = g.math('MULTIPLY', g.math('MULTIPLY', read(g, 'sf_size'), grow), fade)
+    lvel = read(g, 'velocity', 'FLOAT_VECTOR')
+    speed = g.vector('LENGTH', lvel)
+    lp = ctx.to_local(g.node('GeometryNodeInputPosition').outputs[0])
+    has_color = s.emit_color_mode != 'MATERIAL' or s.emit_opacity < 0.999 or s.emit_fade > 1e-4
+    color = read(g, 'sf_color', 'FLOAT_COLOR') if has_color else (1.0, 1.0, 1.0, 1.0)
+    rotation = read(g, 'sf_spin', 'FLOAT_VECTOR')
+    aligned = None
+    for i, layer, m, e in mods:
+        t = e.pmod
+        driver_of = lambda name, expr='v', m=m: g.scalar(m, 'sf.effects[0].' + name, expr)
+        if t not in {'COLOR', 'SCALE', 'SPIN'}:
+            continue
+        if t == 'SPIN' and e.p_spin_mode != 'ALIGN':
+            continue
+        w = ctx.weight(m, i, lp)
+        if t == 'SPIN':
+            al = g.node('FunctionNodeAlignRotationToVector', 'Align to motion', axis='Z', pivot_axis='AUTO')
+            g.feed(al.inputs['Rotation'], rotation if aligned is None else aligned)
+            g.feed(al.inputs['Factor'], g.math('MULTIPLY', w, g.math('GREATER_THAN', speed, 1e-4)))
+            g.feed(al.inputs['Vector'], lvel)
+            aligned = al.outputs[0]
+            continue
+        mode = e.p_color_mode if t == 'COLOR' else e.p_scale_mode
+        strength = g.math('MULTIPLY', g.math('MULTIPLY', driver_of('strength'), driver_of('enabled')), g.scalar(obj, f'sf.effects[{i}].enabled'))
+        if mode == 'LIFE':
+            x = life_t
+        elif mode == 'SPEED':
+            x = g.clamp(g.math('DIVIDE', speed, driver_of('p_amount', 'max(v,0.0001)')))
+        elif mode == 'RANDOM':
+            x = rand(g, 'FLOAT', 0.0, 1.0, 313 + i, lid, 'Random pick')
         else:
-            if s.emit_shape=='CUBE':
-                shape=g.node('GeometryNodeMeshCube');shape.inputs['Size'].default_value=(2,2,2)
+            x = w
+        factor = strength if mode == 'FIELD' else w
+        if t == 'COLOR':
+            has_color = True
+            if mode == 'CONSTANT':
+                target = g.driven_vector(m, 'sf.effects[0].p_color')
             else:
-                shape=g.node('GeometryNodeMeshIcoSphere');shape.inputs['Radius'].default_value=1.0;shape.inputs['Subdivisions'].default_value=2
-            smooth=g.node('GeometryNodeSetShadeSmooth');g.feed(smooth.inputs['Geometry'],shape.outputs['Mesh']);smooth.inputs['Shade Smooth'].default_value=s.emit_shape!='CUBE'
-            mat=g.node('GeometryNodeSetMaterial');g.feed(mat.inputs['Geometry'],smooth.outputs[0]);mat.inputs['Material'].default_value=mat_for()
-            g.feed(inst.inputs['Instance'],mat.outputs[0])
-        g.feed(inst.inputs['Rotation'],rotation)
-        g.feed(inst.inputs['Scale'],scale)
-        result=inst.outputs['Instances']
-    if s.emit_trail_only and s.emit_trail:result=None
+                gn = g.node('GeometryNodeGroup', 'Colour ramp')
+                gn.node_tree = ramp_group(e)
+                g.feed(gn.inputs[0], x)
+                target = gn.outputs[0]
+            color = cmix(g, color, target, factor)
+        else:
+            gn = g.node('GeometryNodeGroup', 'Scale curve')
+            gn.node_tree = curve_group(e)
+            g.feed(gn.inputs[0], x)
+            scale = g.math('MULTIPLY', scale, mix(g, 1.0, gn.outputs[0], factor))
+    if aligned is not None:
+        rotation = aligned
+    if has_color:
+        parts = store(g, parts, 'sf_color', color, 'FLOAT_COLOR')
+        parts = store(g, parts, 'sf_glow', P('emit_glow'))
+        fa = smoothstep(g, g.clamp(g.math('DIVIDE', g.math('SUBTRACT', l, a), g.math('MAXIMUM', g.math('MULTIPLY', P('emit_fade'), l), 1e-4))))
+        fa = g.math('MAXIMUM', fa, g.math('LESS_THAN', P('emit_fade'), 1e-4))
+        parts = store(g, parts, 'sf_alpha', g.math('MULTIPLY', P('emit_opacity'), fa))
+    mat_for = lambda: color_material() if has_color else particle_material(s.emit_preset or None)
+    shape_kind = 'OBJECT' if (s.emit_instance or s.emit_collection is not None) else s.emit_shape
+    if shape_kind == 'STREAK':
+        al = g.node('FunctionNodeAlignRotationToVector', 'Streak along motion', axis='Z', pivot_axis='AUTO')
+        g.feed(al.inputs['Vector'], lvel)
+        g.feed(al.inputs['Factor'], g.math('GREATER_THAN', speed, 1e-5))
+        rotation = al.outputs[0]
+        long = g.math('ADD', scale, g.math('MULTIPLY', g.math('MULTIPLY', speed, P('emit_streak')), 0.5))
+        scale = combine(g, scale, scale, long)
+    if shape_kind == 'BLOB':
+        pv = g.node('GeometryNodePointsToVolume', 'Blobs')
+        g.feed(pv.inputs['Points'], parts)
+        g.feed(pv.inputs['Radius'], g.math('MULTIPLY', scale, P('emit_blob')))
+        pv.inputs['Resolution Mode'].default_value = 'Size'
+        g.feed(pv.inputs['Voxel Size'], P('emit_blob_voxel', 'max(v,0.002)'))
+        vm = g.node('GeometryNodeVolumeToMesh', 'Blobby mesh')
+        g.feed(vm.inputs['Volume'], pv.outputs[0])
+        blob = vm.outputs[0]
+        if has_color:
+            nn = g.node('GeometryNodeSampleNearest', 'Nearest particle', domain='POINT')
+            g.feed(nn.inputs['Geometry'], parts)
+            g.feed(nn.inputs['Sample Position'], g.node('GeometryNodeInputPosition').outputs[0])
+            for an, kd in (('sf_color', 'FLOAT_COLOR'), ('sf_alpha', 'FLOAT'), ('sf_glow', 'FLOAT')):
+                blob = store(g, blob, an, sample_index(g, parts, read(g, an, kd), nn.outputs['Index'], kd), kd)
+        sm = g.node('GeometryNodeSetShadeSmooth')
+        g.feed(sm.inputs['Geometry'], blob)
+        mat = g.node('GeometryNodeSetMaterial')
+        g.feed(mat.inputs['Geometry'], sm.outputs[0])
+        mat.inputs['Material'].default_value = mat_for()
+        result = mat.outputs[0]
+    elif s.emit_shape == 'POINT' and not s.emit_instance and s.emit_collection is None:
+        rad = g.node('GeometryNodeSetPointRadius')
+        g.feed(rad.inputs['Points'], parts)
+        g.feed(rad.inputs['Radius'], scale)
+        mat = g.node('GeometryNodeSetMaterial')
+        g.feed(mat.inputs['Geometry'], rad.outputs[0])
+        mat.inputs['Material'].default_value = mat_for()
+        result = mat.outputs[0]
+    else:
+        inst = g.node('GeometryNodeInstanceOnPoints', 'Particle shape')
+        g.feed(inst.inputs['Points'], parts)
+        if s.emit_collection is not None and not s.emit_instance:
+            ci = g.node('GeometryNodeCollectionInfo', 'Particle collection', transform_space='ORIGINAL')
+            ci.inputs['Collection'].default_value = s.emit_collection
+            ci.inputs['Separate Children'].default_value = True
+            ci.inputs['Reset Children'].default_value = True
+            g.feed(inst.inputs['Instance'], ci.outputs[0])
+            inst.inputs['Pick Instance'].default_value = True
+            g.feed(inst.inputs['Instance Index'], rand(g, 'INT', 0, len(s.emit_collection.all_objects) - 1 if s.emit_collection.all_objects else 0, 5151, lid, 'Which object'))
+        elif s.emit_instance:
+            oi = g.node('GeometryNodeObjectInfo', 'Particle object', transform_space='ORIGINAL')
+            oi.inputs['Object'].default_value = s.emit_instance
+            oi.inputs['As Instance'].default_value = True
+            g.feed(inst.inputs['Instance'], oi.outputs['Geometry'])
+        else:
+            if s.emit_shape == 'CUBE':
+                shape = g.node('GeometryNodeMeshCube')
+                shape.inputs['Size'].default_value = (2, 2, 2)
+            else:
+                shape = g.node('GeometryNodeMeshIcoSphere')
+                shape.inputs['Radius'].default_value = 1.0
+                shape.inputs['Subdivisions'].default_value = 2
+            smooth = g.node('GeometryNodeSetShadeSmooth')
+            g.feed(smooth.inputs['Geometry'], shape.outputs['Mesh'])
+            smooth.inputs['Shade Smooth'].default_value = s.emit_shape != 'CUBE'
+            mat = g.node('GeometryNodeSetMaterial')
+            g.feed(mat.inputs['Geometry'], smooth.outputs[0])
+            mat.inputs['Material'].default_value = mat_for()
+            g.feed(inst.inputs['Instance'], mat.outputs[0])
+        g.feed(inst.inputs['Rotation'], rotation)
+        g.feed(inst.inputs['Scale'], scale)
+        result = inst.outputs['Instances']
+    if s.emit_trail_only and s.emit_trail:
+        result = None
     if s.emit_trail:
-        tr=sim_out.outputs['Trails']
-        tr=delete(g,tr,g.math('MULTIPLY',g.node('GeometryNodeIsViewport').outputs[0],g.math('GREATER_THAN',rand(g,'FLOAT',0.0,1.0,977,read(g,'sf_id','INT'),'Viewport share'),P('emit_viewport','v/100'))))
-        t=g.math('DIVIDE',read(g,'sf_tage'),g.math('MAXIMUM',g.math('SUBTRACT',P('emit_trail_length'),1.0),1.0))
-        tr=store(g,tr,'sf_trail',t)
-        tr=store(g,tr,'sf_alpha',g.math('MULTIPLY',P('emit_opacity'),g.math('SUBTRACT',1.0,g.math('MULTIPLY',t,P('emit_trail_fade')))))
-        pc=g.node('GeometryNodePointsToCurves','Trails');g.feed(pc.inputs['Points'],tr)
-        g.feed(pc.inputs['Curve Group ID'],read(g,'sf_id','INT'));g.feed(pc.inputs['Weight'],read(g,'sf_tage'))
-        cr=g.node('GeometryNodeSetCurveRadius','Trail taper');g.feed(cr.inputs['Curve'],pc.outputs[0])
-        g.feed(cr.inputs['Radius'],g.math('MULTIPLY',P('emit_trail_width'),g.math('SUBTRACT',1.0,g.math('MULTIPLY',t,P('emit_trail_taper')))))
-        trails=cr.outputs[0]
+        tr = sim_out.outputs['Trails']
+        tr = delete(g, tr, g.math('MULTIPLY', g.node('GeometryNodeIsViewport').outputs[0], g.math('GREATER_THAN', rand(g, 'FLOAT', 0.0, 1.0, 977, read(g, 'sf_id', 'INT'), 'Viewport share'), P('emit_viewport', 'v/100'))))
+        t = g.math('DIVIDE', read(g, 'sf_tage'), g.math('MAXIMUM', g.math('SUBTRACT', P('emit_trail_length'), 1.0), 1.0))
+        tr = store(g, tr, 'sf_trail', t)
+        tr = store(g, tr, 'sf_alpha', g.math('MULTIPLY', P('emit_opacity'), g.math('SUBTRACT', 1.0, g.math('MULTIPLY', t, P('emit_trail_fade')))))
+        pc = g.node('GeometryNodePointsToCurves', 'Trails')
+        g.feed(pc.inputs['Points'], tr)
+        g.feed(pc.inputs['Curve Group ID'], read(g, 'sf_id', 'INT'))
+        g.feed(pc.inputs['Weight'], read(g, 'sf_tage'))
+        cr = g.node('GeometryNodeSetCurveRadius', 'Trail taper')
+        g.feed(cr.inputs['Curve'], pc.outputs[0])
+        g.feed(cr.inputs['Radius'], g.math('MULTIPLY', P('emit_trail_width'), g.math('SUBTRACT', 1.0, g.math('MULTIPLY', t, P('emit_trail_taper')))))
+        trails = cr.outputs[0]
         if s.emit_trail_mesh:
-            prof=g.node('GeometryNodeCurvePrimitiveCircle','Trail profile');prof.inputs['Resolution'].default_value=6;prof.inputs['Radius'].default_value=1.0
-            cm=g.node('GeometryNodeCurveToMesh','Trail tubes');g.feed(cm.inputs['Curve'],trails);g.feed(cm.inputs['Profile Curve'],prof.outputs['Curve'])
-            if 'Scale' in cm.inputs:g.feed(cm.inputs['Scale'],g.node('GeometryNodeInputRadius').outputs[0])
-            sm=g.node('GeometryNodeSetShadeSmooth');g.feed(sm.inputs['Geometry'],cm.outputs[0]);trails=sm.outputs[0]
-        tm=g.node('GeometryNodeSetMaterial','Trail material');g.feed(tm.inputs['Geometry'],trails);tm.inputs['Material'].default_value=mat_for()
-        result=tm.outputs[0] if result is None else join(g,result,tm.outputs[0])
-    if world:
-        back=g.node('GeometryNodeTransform','Back to object space');g.feed(back.inputs['Geometry'],result)
-        back.inputs['Mode'].default_value='Matrix';g.feed(back.inputs['Transform'],Minv);result=back.outputs[0]
-    guide=emitter_guide(g,obj)
-    if guide is not None:result=join(g,result,guide)
-    g.feed(out.inputs[0],result)
+            prof = g.node('GeometryNodeCurvePrimitiveCircle', 'Trail profile')
+            prof.inputs['Resolution'].default_value = 6
+            prof.inputs['Radius'].default_value = 1.0
+            cm = g.node('GeometryNodeCurveToMesh', 'Trail tubes')
+            g.feed(cm.inputs['Curve'], trails)
+            g.feed(cm.inputs['Profile Curve'], prof.outputs['Curve'])
+            if 'Scale' in cm.inputs:
+                g.feed(cm.inputs['Scale'], g.node('GeometryNodeInputRadius').outputs[0])
+            sm = g.node('GeometryNodeSetShadeSmooth')
+            g.feed(sm.inputs['Geometry'], cm.outputs[0])
+            trails = sm.outputs[0]
+        tm = g.node('GeometryNodeSetMaterial', 'Trail material')
+        g.feed(tm.inputs['Geometry'], trails)
+        tm.inputs['Material'].default_value = mat_for()
+        result = tm.outputs[0] if result is None else join(g, result, tm.outputs[0])
+    if ctx.world:
+        back = g.node('GeometryNodeTransform', 'Back to object space')
+        g.feed(back.inputs['Geometry'], result)
+        back.inputs['Mode'].default_value = 'Matrix'
+        g.feed(back.inputs['Transform'], ctx.Minv)
+        result = back.outputs[0]
+    guide = emitter_guide(g, obj)
+    if guide is not None:
+        result = join(g, result, guide)
+    return result
+
+
+def _build(g, obj):
+    s = obj.sf
+    out = g.node('NodeGroupOutput')
+    sim_in = g.node('GeometryNodeSimulationInput', 'Particles · previous frame')
+    sim_out = g.node('GeometryNodeSimulationOutput', 'Particles · next frame')
+    sim_in.pair_with_output(sim_out)
+    sim_out.state_items.new('INT', 'Next ID')
+    sim_in.inputs['Next ID'].default_value = 1
+    next_id = sim_in.outputs['Next ID']
+
+    ctx = _ParticleCtx(g, obj, sim_in, sim_out)
+    mods = links(obj)
+
+    v, kills, collide, spin, sticky, starts, held, spawns, pre_store = _apply_motion_modifiers(ctx, mods)
+    prev = ctx.prev
+    for item in pre_store:
+        if len(item) == 2:
+            prev = store(g, prev, item[0], item[1])
+        else:
+            name, val, kind, sel = item
+            n = g.node('GeometryNodeStoreNamedAttribute', name, data_type=kind, domain='POINT')
+            g.feed(n.inputs['Geometry'], prev)
+            n.inputs['Name'].default_value = name
+            g.feed(n.inputs['Selection'], sel)
+            g.feed(n.inputs['Value'], val)
+            prev = n.outputs[0]
+
+    state = store(g, prev, 'velocity', v, 'FLOAT_VECTOR')
+    if held is not None:
+        state = store(g, state, 'sf_hold', g.math('MAXIMUM', read(g, 'sf_hold'), held))
+    setp = g.node('GeometryNodeSetPosition', 'Integrate')
+    g.feed(setp.inputs['Geometry'], state)
+    g.feed(setp.inputs['Offset'], g.vector('SCALE', read(g, 'velocity', 'FLOAT_VECTOR'), ctx.dt))
+    state = setp.outputs[0]
+    if spin is not None:
+        state = store(g, state, 'sf_spin', g.vector('ADD', read(g, 'sf_spin', 'FLOAT_VECTOR'), spin), 'FLOAT_VECTOR')
+
+    state = _apply_collisions(ctx, state, collide)
+    state = _apply_sticky(ctx, state, sticky)
+    state = store(g, state, 'sf_age', g.math('ADD', read(g, 'sf_age'), g.math('MULTIPLY', ctx.dt, g.math('SUBTRACT', 1.0, read(g, 'sf_hold')))))
+
+    dead = g.math('GREATER_THAN', read(g, 'sf_age'), read(g, 'sf_life'))
+    for k in kills:
+        dead = g.math('MAXIMUM', dead, k)
+    dead = _apply_camera_kill(ctx, dead)
+    dead, children, next_id = _apply_spawns(ctx, state, dead, spawns, collide, next_id)
+
+    alive = delete(g, state, dead)
+    if children:
+        alive = join(g, alive, *children)
+
+    state, next_id = _build_births(ctx, alive, starts, next_id)
+    g.feed(sim_out.inputs['Geometry'], state)
+    if s.emit_trail:
+        sim_out.state_items.new('GEOMETRY', 'Trails')
+        aged = store(g, sim_in.outputs['Trails'], 'sf_tage', g.math('ADD', read(g, 'sf_tage'), 1.0))
+        aged = delete(g, aged, g.math('GREATER_THAN', read(g, 'sf_tage'), g.math('SUBTRACT', ctx.P('emit_trail_length'), 0.5)))
+        g.feed(sim_out.inputs['Trails'], join(g, aged, store(g, state, 'sf_tage', 0.0)))
+    g.feed(sim_out.inputs['Next ID'], next_id)
+    if ctx.world:
+        g.feed(sim_out.inputs['Emitter location'], ctx.origin)
+        sim_out.inputs['Emitter seen'].default_value = 1
+        g.feed(sim_out.inputs['Emitter transform'], ctx.M)
+
+    result = _build_look(ctx, sim_out.outputs['Geometry'], sim_out, mods)
+    g.feed(out.inputs[0], result)
 
 
 def emitter_guide(g,obj):
@@ -1299,6 +1699,7 @@ def pm_mesh(kind):
         parts.append(_polyline([((0.05+0.45*i/n)*math.cos(i/n*math.tau*2.5),(0.05+0.45*i/n)*math.sin(i/n*math.tau*2.5),0) for i in range(n+1)]))
         r=0.5;v=[(x,y,z) for z in (-r,r) for y in (-r,r) for x in (-r,r)]
         segs+=[(v[i],v[j]) for i in range(8) for j in range(i+1,8) if sum(a!=b for a,b in zip(v[i],v[j]))==1]
+        segs+=_arrow(1.0)
     elif kind=='VORTEX':
         for z,r in ((0.6,0.6),(0.2,0.42),(-0.2,0.26),(-0.6,0.12)):parts.append(_circle(r,z))
         segs+=[((0,0,-0.8),(0,0,0.9)),((0,0,0.9),(0.08,0,0.75)),((0,0,0.9),(-0.08,0,0.75))]
@@ -1500,7 +1901,7 @@ def target_emitters(context):
             from .stack import current
             it=current(context)
             if it is not None and it.gowner is not None and it.gowner.sf.kind=='EMITTER':out.append(it.gowner)
-        except Exception:pass
+        except (AttributeError,ReferenceError,ImportError):pass
     if not out:
         ems=[o for o in context.scene.objects if o.sf.kind=='EMITTER']
         if len(ems)==1:out=ems
@@ -1690,6 +2091,74 @@ class SF_OT_pmod_move(bpy.types.Operator):
         build(obj,force=True);return {'FINISHED'}
 
 
+CLIPBOARD=[]  # names of copied particle modifier objects, top to bottom
+
+
+def copy_modifiers(obj,index=-1):
+    """Put one modifier (stack slot `index`) or the whole stack of `obj` on the clipboard."""
+    mods=[m for i,l,m,e in links(obj) if index<0 or i==index]
+    CLIPBOARD[:]=[m.name for m in mods]
+    return len(mods)
+
+
+def paste_modifiers(context,targets,linked=False):
+    """Add the copied modifiers to the bottom of each target's stack. Not linked: each emitter
+    gets its own independent copies. Linked: they share the same modifier objects."""
+    from .stack import copy_pmod
+    src=[bpy.data.objects.get(n) for n in CLIPBOARD]
+    src=[m for m in src if m is not None and m.sf.kind=='PMODIFIER']
+    if not src:return 0
+    n=0
+    for obj in targets:
+        for m in src:
+            if linked and any(l.layer_type=='PMOD' and l.p_modifier==m for l in obj.sf.effects):continue
+            link_modifier(obj,m if linked else copy_pmod(m));n+=1
+        build(obj,force=True)
+    return n
+
+
+def paste_targets(context,name=''):
+    o=bpy.data.objects.get(name) if name else None
+    if o is not None:return [o] if o.sf.kind=='EMITTER' else []
+    sel=[o for o in context.selected_objects if o.sf.kind=='EMITTER']
+    a=context.active_object
+    if a is not None and a.sf.kind=='EMITTER' and a not in sel:sel.append(a)
+    return sel
+
+
+class SF_OT_pmod_copy(bpy.types.Operator):
+    bl_idname='studio_fields.pmod_copy';bl_label='Copy Modifiers'
+    bl_description='Copy this modifier (or the whole stack) so you can paste it onto other emitters'
+    emitter_name:StringProperty();index:IntProperty(default=-1)
+    def execute(self,context):
+        obj=_emitter(context,self.emitter_name)
+        if not obj:return {'CANCELLED'}
+        n=copy_modifiers(obj,self.index)
+        if not n:self.report({'WARNING'},'Nothing to copy');return {'CANCELLED'}
+        self.report({'INFO'},f'Copied {n} modifier'+('s' if n>1 else ''));return {'FINISHED'}
+
+
+class SF_OT_pmod_paste(bpy.types.Operator):
+    bl_idname='studio_fields.pmod_paste';bl_label='Paste Modifiers'
+    bl_options={'UNDO'}
+    emitter_name:StringProperty();linked:BoolProperty(default=False)
+    @classmethod
+    def description(cls,context,props):
+        names=', '.join(CLIPBOARD) or 'nothing copied yet'
+        if props.linked:return f'Paste linked ({names}): this emitter shares the same modifiers, so editing one changes both'
+        return f'Paste ({names}): this emitter gets its own copies, at the bottom of its stack'
+    @classmethod
+    def poll(cls,context):
+        if not CLIPBOARD:cls.poll_message_set('Copy a modifier first');return False
+        return True
+    def execute(self,context):
+        targets=paste_targets(context,self.emitter_name)
+        if not targets:self.report({'WARNING'},'Select an emitter to paste onto');return {'CANCELLED'}
+        n=paste_modifiers(context,targets,self.linked)
+        if not n:self.report({'WARNING'},'The copied modifiers are gone or already there');return {'CANCELLED'}
+        self.report({'INFO'},f'Pasted {n} modifier'+('s' if n>1 else ''));return {'FINISHED'}
+
+
 class SF_OT_pmod_remove(bpy.types.Operator):
     bl_idname='studio_fields.pmod_remove';bl_label='Remove from Emitter'
     bl_description='Stop this emitter using the modifier. The modifier object stays in the scene'
@@ -1714,6 +2183,17 @@ class SF_OT_emitter_use_map(bpy.types.Operator):
         obj=_emitter(context)
         if not obj:return {'CANCELLED'}
         obj.sf.emit_map=self.name;build(obj);return {'FINISHED'}
+
+
+class SF_OT_emit_raise_max(bpy.types.Operator):
+    bl_idname='studio_fields.emit_raise_max';bl_label='Raise Max Particles'
+    bl_description='Raise Max Particles so the emitter can hold Rate x Life particles and emit smoothly'
+    bl_options={'REGISTER','UNDO'}
+    value:bpy.props.IntProperty()
+    def execute(self,context):
+        obj=_emitter(context)
+        if not obj:return {'CANCELLED'}
+        obj.sf.emit_max=min(self.value,2000000);return {'FINISHED'}
 
 
 class SF_MT_particle_modifiers(bpy.types.Menu):
@@ -1767,7 +2247,13 @@ def draw(layout,context,obj):
             box.prop(s,'emit_mode',text='From')
             if s.emit_mode in {'EACH_VERT','EACH_FACE'} and s.emit_count_mode in {'BURST','PULSE'}:note(box,'Every element fires on each burst; the particle count is ignored.')
             maps=sorted({o.sf.map_name for o in bpy.data.objects if o.sf.kind=='WEIGHTMAP'}|{o.sf.dis_prefix+'_emit' for o in bpy.data.objects if o.sf.kind=='DISSOLVE'})
-            box.prop(s,'emit_map',text='Only Where',icon='GROUP_VERTEX')
+            src=s.emit_source
+            if src is not None and getattr(src,'vertex_groups',None) is not None and len(src.vertex_groups):
+                # Pick one of the source's vertex groups (any name still works for Weight Map attributes).
+                box.prop_search(s,'emit_map',src,'vertex_groups',text='Only Where',icon='GROUP_VERTEX')
+            else:
+                row=box.row();row.prop(s,'emit_map',text='Only Where',icon='GROUP_VERTEX')
+                if src is not None and src.type=='MESH' and not s.emit_map:note(box,'Add a vertex group to the source mesh to pick it here.')
             if maps and not s.emit_map:
                 flow=box.grid_flow(row_major=True,columns=2,even_columns=True,align=True)
                 for n in maps[:6]:flow.operator('studio_fields.emitter_use_map',text=n,icon='ADD').name=n
@@ -1783,7 +2269,12 @@ def draw(layout,context,obj):
     box=section(layout,'emit_birth','Birth')
     if box:
         box.row(align=True).prop(s,'emit_count_mode',expand=True)
-        if s.emit_count_mode=='RATE':box.prop(s,'emit_rate',text='Particles per Second')
+        if s.emit_count_mode=='RATE':
+            box.prop(s,'emit_rate',text='Particles per Second')
+            need=int(s.emit_rate*s.emit_life*(1+s.emit_life_random))+1
+            if need>s.emit_max:
+                note(box,f'Max Particles ({s.emit_max:,}) limits this to {int(s.emit_max/max(s.emit_life*(1+s.emit_life_random),1e-3)):,}/s.')
+                box.operator('studio_fields.emit_raise_max',text=f'Raise Max to {need:,}',icon='TRIA_UP').value=need
         else:box.prop(s,'emit_total',text={'TOTAL':'Particles','BURST':'Particles in Burst','PULSE':'Particles per Pulse'}[s.emit_count_mode])
         if s.emit_count_mode=='PULSE':box.prop(s,'emit_pulse',text='Every (frames)')
         row=box.row(align=True);row.prop(s,'emit_start',text='At Frame' if s.emit_count_mode=='BURST' else 'From')
@@ -1854,8 +2345,11 @@ def draw_modifier(layout,m,e):
         col.prop(e,'p_noise_type')
         col.prop(e,'p_amount',text='Strength' if e.p_turb_mode=='FORCE' else 'Flow Speed')
         if e.p_turb_mode=='FLOW':col.prop(e,'p_rate',text='Grip')
+        col.prop(e,'p_drift',text='Drift')
         c=col.column(align=True);c.prop(e,'p_scale',text='Size');c.prop(e,'p_detail');c.prop(e,'p_speed',text='Evolve Speed')
-        note(col,'Move, rotate or scale this object to move the pattern.')
+        c=col.column(align=True);c.prop(e,'p_layers')
+        if e.p_layers>1:c.prop(e,'p_layer_size');c.prop(e,'p_layer_strength')
+        note(col,'Move, rotate or scale to shape the pattern. The arrow shows the Drift direction.')
     elif t=='DRAG':col.prop(e,'p_amount',text='Drag')
     elif t=='LIMIT':
         c=col.column(align=True);c.prop(e,'p_min',text='Min Speed');c.prop(e,'p_amount',text='Max Speed')
@@ -1978,11 +2472,17 @@ def draw_dynamics(layout,obj):
             o=up.operator('studio_fields.pmod_move',text='',icon='TRIA_UP',emboss=False);o.emitter_name=obj.name;o.index=i;o.direction=-1
             dn=row.row(align=True);dn.enabled=n<len(mods)-1
             o=dn.operator('studio_fields.pmod_move',text='',icon='TRIA_DOWN',emboss=False);o.emitter_name=obj.name;o.index=i;o.direction=1
+            o=row.operator('studio_fields.pmod_copy',text='',icon='COPYDOWN',emboss=False);o.emitter_name=obj.name;o.index=i
             o=row.operator('studio_fields.pmod_remove',text='',icon='X',emboss=False);o.emitter_name=obj.name;o.index=i
         row=box.row(align=True)
         row.menu('SF_MT_particle_modifiers',text='Add Modifier',icon='ADD')
         row.menu('SF_MT_particle_modifiers_link',text='Use Existing',icon='LINKED')
         box.prop(s,'ui_pick_modifier',text='Use',icon='LINKED')
+        row=box.row(align=True)
+        rc=row.row(align=True);rc.enabled=bool(mods)
+        o=rc.operator('studio_fields.pmod_copy',text='Copy Stack',icon='COPYDOWN');o.emitter_name=obj.name;o.index=-1
+        o=row.operator('studio_fields.pmod_paste',text='Paste',icon='PASTEDOWN');o.emitter_name=obj.name;o.linked=False
+        o=row.operator('studio_fields.pmod_paste',text='',icon='LINKED');o.emitter_name=obj.name;o.linked=True
         draw_selected_modifier(layout,obj,sel,bool(mods))
     box=section(layout,'emit_forces','Scene Forces',True)
     if box:
@@ -2166,7 +2666,7 @@ class SF_OT_particle_inspect(bpy.types.Operator):
         return {'FINISHED'}
 
 
-PUI_CLASSES=(SF_OT_pmod_active,SF_OT_pmod_reset,SF_OT_particle_inspect)
+PUI_CLASSES=(SF_OT_pmod_copy,SF_OT_pmod_paste,SF_OT_pmod_active,SF_OT_pmod_reset,SF_OT_particle_inspect)
 
 
 def draw_modifier_settings(layout,m,e):
@@ -2207,7 +2707,7 @@ def add_menu(self,context):
     self.layout.menu('SF_MT_emitters',**iv('PARTICLES'))
 
 
-CLASSES=(SF_OT_add_emitter,SF_OT_emitter_preset,SF_OT_emitter_bake,SF_OT_emitter_use_map,SF_OT_pmod_add,SF_OT_pmod_link,SF_OT_pmod_to_selected,
+CLASSES=(SF_OT_emit_raise_max,SF_OT_add_emitter,SF_OT_emitter_preset,SF_OT_emitter_bake,SF_OT_emitter_use_map,SF_OT_pmod_add,SF_OT_pmod_link,SF_OT_pmod_to_selected,
          SF_OT_pmod_select,SF_OT_pmod_move,SF_OT_pmod_remove,SF_MT_particle_modifiers,SF_MT_particle_modifiers_link,SF_MT_emitters)+PUI_CLASSES
 
 
@@ -2218,5 +2718,5 @@ def register():
 
 def unregister():
     try:bpy.types.SF_MT_add.remove(add_menu)
-    except Exception:pass
+    except (AttributeError,ValueError):pass
     for cls in reversed(CLASSES):bpy.utils.unregister_class(cls)
